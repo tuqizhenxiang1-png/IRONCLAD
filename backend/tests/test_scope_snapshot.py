@@ -1,0 +1,305 @@
+"""ScopeSnapshot の検証。実 DB は不要。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from app.services.errors import ScopeViolationError
+from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+from app.services.target_normalizer import normalize_target
+
+HOST = "a.example.com"
+
+
+def _kwargs(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "allowed_hosts": [HOST],
+        "allowed_cidrs": ["10.0.0.0/8"],
+        "allowed_ports": [443],
+        "allowed_paths": ["/"],
+        "excluded_hosts": [],
+        "excluded_cidrs": [],
+        "excluded_paths": [],
+        "allow_redirects": True,
+        "max_redirects": 3,
+        "allowed_methods": ["GET", "HEAD"],
+        "limits": ScopeLimits(
+            max_requests=100,
+            max_depth=3,
+            request_timeout_ms=10_000,
+            max_response_bytes=1_000_000,
+        ),
+    }
+    base.update(overrides)
+    return base
+
+
+def _scope(**overrides: Any) -> ScopeSnapshot:
+    return ScopeSnapshot(**_kwargs(**overrides))
+
+
+def test_valid_scope() -> None:
+    scope = _scope()
+
+    assert scope.allowed_hosts == (HOST,)
+    assert scope.allowed_ports == (443,)
+    assert scope.allowed_methods == ("GET", "HEAD")
+
+
+def test_hosts_are_normalized() -> None:
+    scope = _scope(allowed_hosts=["A.Example.COM"])
+
+    assert scope.allowed_hosts == (HOST,)
+
+
+@pytest.mark.parametrize("missing", list(_kwargs().keys()))
+def test_missing_key_rejected(missing: str) -> None:
+    data = _kwargs()
+    del data[missing]
+
+    with pytest.raises(ValidationError):
+        ScopeSnapshot(**data)
+
+
+def test_extra_key_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ScopeSnapshot(**_kwargs(unknown="x"))
+
+
+def test_limits_extra_key_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ScopeLimits(
+            max_requests=1,
+            max_depth=1,
+            request_timeout_ms=1,
+            max_response_bytes=1,
+            unknown=1,
+        )
+
+
+@pytest.mark.parametrize("value", ["1", 1.5, None])
+def test_max_redirects_requires_int(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        _scope(max_redirects=value)
+
+
+def test_bool_is_not_accepted_as_int() -> None:
+    with pytest.raises(ValidationError):
+        _scope(max_redirects=True)
+
+
+def test_allow_redirects_requires_bool() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allow_redirects=1)
+
+
+@pytest.mark.parametrize("port", [0, 65_536, 1.5])
+def test_invalid_port(port: Any) -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_ports=[port])
+
+
+def test_empty_allowed_ports_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_ports=[])
+
+
+def test_duplicate_ports_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_ports=[443, 443])
+
+
+def test_duplicate_hosts_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_hosts=[HOST, HOST.upper()])
+
+
+@pytest.mark.parametrize("cidr", ["10.0.0.0/33", "not-a-cidr", "10.0.0.0/8/8"])
+def test_invalid_cidr(cidr: str) -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_cidrs=[cidr])
+
+
+def test_host_address_cidr_is_normalized_to_32() -> None:
+    # ip_network(strict=False) のためホストアドレスは /32 として受理される
+    scope = _scope(allowed_cidrs=["10.0.0.1"])
+
+    assert scope.allowed_cidrs == ("10.0.0.1/32",)
+
+def test_duplicate_cidrs_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_cidrs=["10.0.0.0/8", "10.0.0.0/8"])
+
+
+def test_excluded_cidr_equal_to_allowed_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(excluded_cidrs=["10.0.0.0/8"])
+
+
+def test_excluded_cidr_containing_allowed_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_cidrs=["10.1.0.0/16"], excluded_cidrs=["10.0.0.0/8"])
+
+
+def test_excluded_cidr_inside_allowed_is_allowed() -> None:
+    scope = _scope(allowed_cidrs=["10.0.0.0/8"], excluded_cidrs=["10.1.0.0/16"])
+
+    assert scope.excluded_cidrs == ("10.1.0.0/16",)
+
+
+def test_host_in_both_lists_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(excluded_hosts=[HOST])
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "OPTIONS"])
+def test_invalid_method(method: str) -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_methods=[method])
+
+def test_methods_are_uppercased() -> None:
+    assert _scope(allowed_methods=["get"]).allowed_methods == ("GET",)
+
+
+def test_empty_paths_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_paths=[])
+
+
+def test_path_without_leading_slash_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_paths=["admin"])
+
+
+def test_duplicate_slash_in_path_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_paths=["/a//b"])
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_limits_must_be_positive(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _scope(
+            limits=ScopeLimits(
+                max_requests=value,
+                max_depth=1,
+                request_timeout_ms=1,
+                max_response_bytes=1,
+            )
+        )
+
+
+def test_frozen_blocks_assignment() -> None:
+    scope = _scope()
+
+    with pytest.raises(ValidationError):
+        scope.allowed_ports = (80,)  # type: ignore[misc]
+
+
+def test_inner_tuple_is_immutable() -> None:
+    scope = _scope()
+
+    with pytest.raises(AttributeError):
+        scope.allowed_hosts.append("b.example.com")  # type: ignore[attr-defined]
+
+
+def test_nested_limits_are_frozen() -> None:
+    scope = _scope()
+
+    with pytest.raises(ValidationError):
+        scope.limits.max_depth = 9  # type: ignore[misc]
+
+
+def test_json_roundtrip() -> None:
+    scope = _scope()
+
+    restored = ScopeSnapshot(**json.loads(scope.model_dump_json()))
+
+    assert restored == scope
+
+
+def test_to_json_dict_uses_lists() -> None:
+    data = _scope().to_json_dict()
+
+    assert isinstance(data["allowed_hosts"], list)
+    assert isinstance(data["limits"], dict)
+
+
+def test_ensure_allowed_accepts_host() -> None:
+    _scope().ensure_allowed(HOST, 443, "/")
+
+
+def test_ensure_allowed_rejects_other_host() -> None:
+    with pytest.raises(ScopeViolationError):
+        _scope().ensure_allowed("b.example.com", 443, "/")
+
+
+def test_ensure_allowed_rejects_port() -> None:
+    with pytest.raises(ScopeViolationError):
+        _scope().ensure_allowed(HOST, 8443, "/")
+
+
+def test_ensure_allowed_accepts_ip_in_cidr() -> None:
+    _scope().ensure_allowed("10.1.2.3", 443, "/")
+
+
+def test_ensure_allowed_rejects_ip_outside_cidr() -> None:
+    with pytest.raises(ScopeViolationError):
+        _scope().ensure_allowed("192.168.0.1", 443, "/")
+
+
+def test_excluded_host_rejected() -> None:
+    # allowed と excluded の重複は構築時に弾かれるため、allowed には入れない
+    scope = _scope(excluded_hosts=["b.example.com"])
+
+    with pytest.raises(ScopeViolationError):
+        scope.ensure_allowed("b.example.com", 443, "/")
+
+
+def test_host_in_both_lists_rejected_at_construction() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allowed_hosts=[HOST, "b.example.com"], excluded_hosts=["b.example.com"])
+        
+def test_path_boundary_admin() -> None:
+    scope = _scope(allowed_paths=["/admin"])
+
+    scope.ensure_allowed(HOST, 443, "/admin")
+    scope.ensure_allowed(HOST, 443, "/admin/users")
+
+
+def test_path_boundary_administrator() -> None:
+    scope = _scope(allowed_paths=["/admin"])
+
+    with pytest.raises(ScopeViolationError):
+        scope.ensure_allowed(HOST, 443, "/administrator")
+
+
+def test_root_prefix_matches_all() -> None:
+    _scope(allowed_paths=["/"]).ensure_allowed(HOST, 443, "/deep/path")
+
+
+def test_excluded_path_boundary() -> None:
+    scope = _scope(allowed_paths=["/"], excluded_paths=["/admin"])
+
+    scope.ensure_allowed(HOST, 443, "/administrator")
+    with pytest.raises(ScopeViolationError):
+        scope.ensure_allowed(HOST, 443, "/admin/x")
+
+
+def test_normalized_target_path_matches_scope() -> None:
+    target = normalize_target(f"https://{HOST}/%61dmin/users")
+    scope = _scope(allowed_paths=["/admin"])
+
+    scope.ensure_allowed(target.target_host, target.effective_port, target.path)
+    assert target.path == "/admin/users"
+
+
+def test_encoded_slash_is_not_a_separator() -> None:
+    scope = _scope(allowed_paths=["/admin"])
+
+    with pytest.raises(ScopeViolationError):
+        scope.ensure_allowed(HOST, 443, "/admin%2Fusers")

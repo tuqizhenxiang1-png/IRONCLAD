@@ -158,8 +158,7 @@ def test_script_template_has_upgrade_and_downgrade() -> None:
 
 def test_head_is_the_scan_job_revision() -> None:
     script = ScriptDirectory.from_config(_config())
-
-    assert script.get_heads() == [HEAD_REVISION]
+    assert script.get_heads() == ["a1c2e3f4b5d6"]
 
 
 def test_initial_revision_is_still_the_base() -> None:

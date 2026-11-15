@@ -1,0 +1,172 @@
+"""イベント metadata の許可キー・値域・サイズ。
+
+任意の dict や自由文字列を監査イベントへそのまま保存しない。
+列挙・固定書式・固定長に限定し、制御文字と NaN を拒否する。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Callable, Final
+
+from app.models.scan_host_quarantine import QuarantineReason
+from app.models.scan_job import ScanErrorCode, ScanJobActor
+from app.services.errors import InvalidEventMetadataError
+from app.services.target_normalizer import normalize_host
+
+MAX_METADATA_BYTES: Final[int] = 512
+MAX_STRING_LENGTH: Final[int] = 256
+MAX_HOST_LENGTH: Final[int] = 253
+
+DENIED_KEY_PARTS: Final[tuple[str, ...]] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "apikey",
+    "api_key",
+    "dsn",
+    "credential",
+    "auth",
+)
+
+# current_stage はモデル上 Text のため、値域はサービス層で固定する。
+ALLOWED_STAGES: Final[frozenset[str]] = frozenset(
+    {"resolve", "connect", "fetch", "analyze", "report"}
+)
+ALLOWED_REASONS: Final[frozenset[str]] = frozenset(
+    {"user_requested", "timeout", "shutdown"}
+)
+ALLOWED_PROFILES: Final[frozenset[str]] = frozenset({"light", "standard", "deep"})
+ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+ERROR_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
+QUARANTINE_REASONS: Final[frozenset[str]] = frozenset(m.value for m in QuarantineReason)
+ACTORS: Final[frozenset[str]] = frozenset(m.value for m in ScanJobActor)
+
+_WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+
+Checker = Callable[[Any, str], None]
+
+
+def _no_control(value: str, key: str) -> None:
+    if _CONTROL.search(value):
+        raise InvalidEventMetadataError(f"{key} contains control characters")
+
+
+def _enum(allowed: frozenset[str]) -> Checker:
+    def check(value: Any, key: str) -> None:
+        if not isinstance(value, str):
+            raise InvalidEventMetadataError(f"{key} must be str")
+        if value not in allowed:
+            raise InvalidEventMetadataError(f"{key} not in allowed values: {value}")
+
+    return check
+
+
+def _short_string(value: Any, key: str) -> None:
+    if not isinstance(value, str):
+        raise InvalidEventMetadataError(f"{key} must be str")
+    if len(value) > MAX_STRING_LENGTH:
+        raise InvalidEventMetadataError(f"{key} too long")
+    _no_control(value, key)
+
+
+def _host(value: Any, key: str) -> None:
+    """ホストは正規化済みであることまで要求する。"""
+    if not isinstance(value, str):
+        raise InvalidEventMetadataError(f"{key} must be str")
+    if not value or len(value) > MAX_HOST_LENGTH:
+        raise InvalidEventMetadataError(f"{key} invalid length")
+    try:
+        normalized = normalize_host(value)
+    except ValueError as exc:
+        raise InvalidEventMetadataError(f"{key} is not a valid host: {value}") from exc
+    if normalized != value:
+        raise InvalidEventMetadataError(
+            f"{key} is not normalized: {value} -> {normalized}"
+        )
+
+def _worker(value: Any, key: str) -> None:
+    if not isinstance(value, str):
+        raise InvalidEventMetadataError(f"{key} must be str")
+    if not _WORKER_ID.match(value):
+        raise InvalidEventMetadataError(f"{key} is not a worker id: {value}")
+
+
+def _int_range(low: int, high: int) -> Checker:
+    def check(value: Any, key: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidEventMetadataError(f"{key} must be int")
+        if not low <= value <= high:
+            raise InvalidEventMetadataError(f"{key} out of range: {value}")
+
+    return check
+
+
+_PROGRESS = _int_range(0, 100)
+
+ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
+    "job_created": {
+        "target_host": _host,
+        "profile": _enum(ALLOWED_PROFILES),
+        "scheme": _enum(ALLOWED_SCHEMES),
+    },
+    "validation_started": {"target_host": _host},
+    "validation_passed": {"target_host": _host, "duration_ms": _int_range(0, 86_400_000)},
+    "validation_failed": {"error_code": _enum(ERROR_CODES)},
+    "scan_started": {"target_host": _host},
+    "progress_updated": {"progress": _PROGRESS, "stage": _enum(ALLOWED_STAGES)},
+    "stage_changed": {"stage": _enum(ALLOWED_STAGES)},
+    "cancellation_requested": {"reason": _enum(ALLOWED_REASONS)},
+    "scan_cancelled": {"error_code": _enum(ERROR_CODES), "progress": _PROGRESS},
+    "scan_completed": {"progress": _PROGRESS},
+    "scan_failed": {"error_code": _enum(ERROR_CODES)},
+    "lease_acquired": {"worker": _worker, "fence": _int_range(0, 2_147_483_647)},
+    "lease_renewed": {"worker": _worker},
+    "lease_expired": {"lease_owner": _worker},
+    "lease_invalidated": {"lease_owner": _worker},
+    "host_quarantined": {
+        "target_host": _host,
+        "reason": _enum(QUARANTINE_REASONS),
+    },
+    "host_quarantine_released": {
+        "target_host": _host,
+        "release_reason": _short_string,
+        "operator_id": _short_string,
+        "released_at": _short_string,
+    },
+}
+
+
+def validate_metadata(event_type: str, metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """イベント種別に応じて metadata を検証し、保存用の dict を返す。"""
+    if metadata is None:
+        return {}
+
+    allowed = ALLOWED_METADATA.get(event_type)
+    if allowed is None:
+        raise InvalidEventMetadataError(f"unknown event_type: {event_type}")
+    if not isinstance(metadata, dict):
+        raise InvalidEventMetadataError(type(metadata).__name__)
+
+    for key, value in metadata.items():
+        if not isinstance(key, str):
+            raise InvalidEventMetadataError(f"non-string key: {key!r}")
+        if any(part in key.lower() for part in DENIED_KEY_PARTS):
+            raise InvalidEventMetadataError(f"denied key: {key}")
+        checker = allowed.get(key)
+        if checker is None:
+            raise InvalidEventMetadataError(f"key not allowed for {event_type}: {key}")
+        checker(value, key)
+
+    try:
+        encoded = json.dumps(metadata, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise InvalidEventMetadataError("not JSON serializable") from exc
+    if len(encoded.encode("utf-8")) > MAX_METADATA_BYTES:
+        raise InvalidEventMetadataError("metadata too large")
+    return dict(metadata)

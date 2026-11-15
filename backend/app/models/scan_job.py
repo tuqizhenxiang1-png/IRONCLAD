@@ -317,7 +317,7 @@ class ScanJobEvent(Base):
             name="scan_job_actor",
         ),
         CheckConstraint(
-            "(from_status IS NULL) = (to_status IS NULL)", name="status_pair"
+            "from_status IS NULL OR to_status IS NOT NULL", name="status_pair"
         ),
         CheckConstraint("fence >= 0", name="fence_non_negative"),
         CheckConstraint("char_length(request_id) <= 128", name="request_id_length"),
