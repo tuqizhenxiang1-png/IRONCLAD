@@ -27,6 +27,7 @@ from app.models.base import Base
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 INITIAL_REVISION = "4f3c1a9b7d2e"
+HEAD_REVISION = "8b7d41c2e9a3"
 
 _RAW_URL = (
     "postgresql://postgres.ref:s3cretpw@db.example.supabase.co:5432/postgres?sslmode=require"
@@ -155,11 +156,18 @@ def test_script_template_has_upgrade_and_downgrade() -> None:
 # --- revisions ---
 
 
-def test_initial_revision_is_single_head() -> None:
+def test_head_is_the_scan_job_revision() -> None:
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == [INITIAL_REVISION]
+    assert script.get_heads() == [HEAD_REVISION]
 
+
+def test_initial_revision_is_still_the_base() -> None:
+    script = ScriptDirectory.from_config(_config())
+
+    revision = script.get_revision(INITIAL_REVISION)
+    assert revision is not None
+    assert revision.down_revision is None
 
 def test_initial_revision_loads_from_script_directory() -> None:
     script = ScriptDirectory.from_config(_config())
@@ -266,7 +274,7 @@ def test_migration_engine_keeps_ssl_and_cache_disabled(
     monkeypatch.setattr(database_module, "create_async_engine", capture)
 
     create_migration_engine(_settings())
-    
+
     assert callable(captured["connect_args"]["prepared_statement_name_func"])
     assert captured["url"].query["prepared_statement_cache_size"] == "0"
     assert captured["connect_args"]["ssl"] == "require"

@@ -1,0 +1,327 @@
+"""スキャンジョブとそのイベント履歴。
+
+- `status` / `error_code` / `event_type` / `actor` は Python Enum + 明示 CHECK 制約
+- Enum の自動 CHECK は名前が命名規則を通らないため `create_constraint=False` とし、
+  マイグレーションと同名の CHECK を明示的に定義する
+- `metadata` は `DeclarativeBase.metadata` と衝突するため属性名を `event_metadata` にする
+"""
+
+from __future__ import annotations
+
+import uuid
+from enum import StrEnum
+from typing import Any, Final
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    PrimaryKeyConstraint,
+    SmallInteger,
+    String,
+    Text,
+    Uuid,
+    desc,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base
+
+
+def _values(enum_cls: type[StrEnum]) -> list[str]:
+    """Enum を値で永続化するための callable。"""
+    return [member.value for member in enum_cls]
+
+
+class ScanJobStatus(StrEnum):
+    QUEUED = "queued"
+    VALIDATING = "validating"
+    RUNNING = "running"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ScanProfile(StrEnum):
+    LIGHT = "light"
+    STANDARD = "standard"
+    DEEP = "deep"
+
+
+class ScannerType(StrEnum):
+    BUILTIN = "builtin"
+
+
+class ScanErrorCode(StrEnum):
+    VALIDATION_FAILED = "VALIDATION_FAILED"
+    TARGET_UNREACHABLE = "TARGET_UNREACHABLE"
+    TIMEOUT = "TIMEOUT"
+    SCANNER_ERROR = "SCANNER_ERROR"
+    LEASE_EXPIRED = "LEASE_EXPIRED"
+    CANCEL_UNCONFIRMED = "CANCEL_UNCONFIRMED"
+    INTERNAL = "INTERNAL"
+
+
+class ScanEventType(StrEnum):
+    JOB_CREATED = "job_created"
+    VALIDATION_STARTED = "validation_started"
+    VALIDATION_PASSED = "validation_passed"
+    VALIDATION_FAILED = "validation_failed"
+    SCAN_STARTED = "scan_started"
+    PROGRESS_UPDATED = "progress_updated"
+    STAGE_CHANGED = "stage_changed"
+    CANCELLATION_REQUESTED = "cancellation_requested"
+    SCAN_CANCELLED = "scan_cancelled"
+    SCAN_COMPLETED = "scan_completed"
+    SCAN_FAILED = "scan_failed"
+    LEASE_ACQUIRED = "lease_acquired"
+    LEASE_RENEWED = "lease_renewed"
+    LEASE_EXPIRED = "lease_expired"
+    LEASE_INVALIDATED = "lease_invalidated"
+    HOST_QUARANTINED = "host_quarantined"
+    HOST_QUARANTINE_RELEASED = "host_quarantine_released"
+
+
+class ScanJobActor(StrEnum):
+    SYSTEM = "system"
+    WORKER = "worker"
+    USER = "user"
+    ADMIN = "admin"
+    OPERATOR = "operator"
+
+
+STATUS_ENUM: Final[Enum] = Enum(
+    ScanJobStatus,
+    native_enum=False,
+    create_constraint=False,
+    length=20,
+    name="scan_job_status",
+    values_callable=_values,
+)
+
+SCANNER_ENUM: Final[Enum] = Enum(
+    ScannerType,
+    native_enum=False,
+    create_constraint=False,
+    length=16,
+    name="scanner_type",
+    values_callable=_values,
+)
+
+SCANNER_ENUM: Final[Enum] = Enum(
+    ScannerType,
+    native_enum=False,
+    create_constraint=False,
+    length=16,
+    name="scanner_type",
+    values_callable=_values,
+)
+
+ERROR_CODE_ENUM: Final[Enum] = Enum(
+    ScanErrorCode,
+    native_enum=False,
+    create_constraint=False,
+    length=64,
+    name="scan_error_code",
+    values_callable=_values,
+)
+
+EVENT_TYPE_ENUM: Final[Enum] = Enum(
+    ScanEventType,
+    native_enum=False,
+    create_constraint=False,
+    length=32,
+    name="scan_event_type",
+    values_callable=_values,
+)
+
+ACTOR_ENUM: Final[Enum] = Enum(
+    ScanJobActor,
+    native_enum=False,
+    create_constraint=False,
+    length=16,
+    name="scan_job_actor",
+    values_callable=_values,
+)
+
+
+class ScanJob(Base):
+    """スキャンジョブ本体。現在状態を 1 行で保持する。"""
+
+    __tablename__ = "scan_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=False,
+        server_default=text("gen_random_uuid()"),
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+
+    target_url: Mapped[str] = mapped_column(Text, nullable=False)
+    target_host: Mapped[str] = mapped_column(Text, nullable=False)
+    target_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    scan_profile: Mapped[str] = mapped_column(Text, nullable=False)
+    scanner_type: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'builtin'")
+    )
+
+    scanner_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    status: Mapped[str] = mapped_column(
+        STATUS_ENUM, nullable=False, server_default=text("'queued'")
+    )
+    progress: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("0")
+    )
+    current_stage: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(ERROR_CODE_ENUM, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    scope_version: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("1")
+    )
+
+    fence: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    row_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+
+    created_at: Mapped[Any] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    started_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_requested_at: Mapped[Any | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_scan_jobs"),
+        CheckConstraint(
+            "status IN ('queued','validating','running','cancelling',"
+            "'cancelled','completed','failed')",
+            name="scan_job_status",
+        ),
+        CheckConstraint("progress BETWEEN 0 AND 100", name="progress_range"),
+        CheckConstraint("fence >= 0", name="fence_non_negative"),
+        CheckConstraint("scanner_type IN ('builtin')", name="scanner_type"),
+        CheckConstraint(
+            "scan_profile IN ('light','standard','deep')", name="scan_profile"
+        ),
+        CheckConstraint("char_length(error_code) <= 64", name="error_code_length"),
+        CheckConstraint("char_length(error_message) <= 500", name="error_message_length"),
+        CheckConstraint(
+            "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
+            "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','INTERNAL')",
+            name="scan_error_code",
+        ),
+        CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),
+        CheckConstraint("target_url ~ '^https?://'", name="target_url_scheme"),
+        CheckConstraint(
+            "target_host <> '' AND target_host = lower(target_host)",
+            name="target_host_normalized",
+        ),
+        CheckConstraint("jsonb_typeof(scope) = 'object'", name="scope_is_object"),
+        CheckConstraint("scope_version >= 1", name="scope_version_positive"),
+        CheckConstraint(
+            "(lease_owner IS NULL) = (lease_expires_at IS NULL)",
+            name="lease_nullity",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0", name="duration_non_negative"
+        ),
+        CheckConstraint(
+            "finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at",
+            name="finished_after_started",
+        ),
+        Index(
+            "ix_scan_jobs_claimable",
+            "created_at",
+            postgresql_where=text("status = 'queued' AND lease_owner IS NULL"),
+        ),
+        Index(
+            "ix_scan_jobs_lease_expired",
+            "lease_expires_at",
+            postgresql_where=text(
+                "lease_expires_at IS NOT NULL "
+                "AND status IN ('validating','running','cancelling')"
+            ),
+        ),
+        Index("ix_scan_jobs_owner_created", "owner_id", desc("created_at")),
+        Index("ix_scan_jobs_org_created", "organization_id", desc("created_at")),
+        Index("ix_scan_jobs_target_host", "target_host", desc("created_at")),
+    )
+
+
+class ScanJobEvent(Base):
+    """ジョブの状態変化・重要イベント。追記のみ。"""
+
+    __tablename__ = "scan_job_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=False,
+        server_default=text("gen_random_uuid()"),
+    )
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "scan_jobs.id",
+            ondelete="RESTRICT",
+            name="fk_scan_job_events_job_id_scan_jobs",
+        ),
+        nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(EVENT_TYPE_ENUM, nullable=False)
+    from_status: Mapped[str | None] = mapped_column(STATUS_ENUM, nullable=True)
+    to_status: Mapped[str | None] = mapped_column(STATUS_ENUM, nullable=True)
+    actor: Mapped[str] = mapped_column(
+        ACTOR_ENUM, nullable=False, server_default=text("'system'")
+    )
+    fence: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    event_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    occurred_at: Mapped[Any] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_scan_job_events"),
+        CheckConstraint(
+            "event_type IN ('job_created','validation_started','validation_passed',"
+            "'validation_failed','scan_started','progress_updated','stage_changed',"
+            "'cancellation_requested','scan_cancelled','scan_completed','scan_failed',"
+            "'lease_acquired','lease_renewed','lease_expired','lease_invalidated',"
+            "'host_quarantined','host_quarantine_released')",
+            name="scan_event_type",
+        ),
+        CheckConstraint(
+            "actor IN ('system','worker','user','admin','operator')",
+            name="scan_job_actor",
+        ),
+        CheckConstraint(
+            "(from_status IS NULL) = (to_status IS NULL)", name="status_pair"
+        ),
+        CheckConstraint("fence >= 0", name="fence_non_negative"),
+        CheckConstraint("char_length(request_id) <= 128", name="request_id_length"),
+        CheckConstraint("jsonb_typeof(metadata) = 'object'", name="metadata_is_object"),
+        Index("ix_scan_job_events_job_time", "job_id", desc("occurred_at")),
+        Index("ix_scan_job_events_occurred", "occurred_at"),
+    )

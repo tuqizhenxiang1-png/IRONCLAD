@@ -8,8 +8,7 @@
 from __future__ import annotations
 
 from app.models.base import Base
+from app.models.scan_host_quarantine import ScanHostQuarantine
+from app.models.scan_job import ScanJob, ScanJobEvent
 
-__all__ = ["Base"]
-
-# 業務モデルは次フェーズで追加する。追加時はここで import する。
-# 例: from app.models.scan_job import ScanJob  # noqa: F401
+__all__ = ["Base", "ScanHostQuarantine", "ScanJob", "ScanJobEvent"]

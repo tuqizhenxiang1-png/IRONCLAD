@@ -1,7 +1,14 @@
-"""IRONCLAD バックエンドアプリケーションパッケージ。"""
+"""モデル登録用パッケージ。
+
+新しいモデルを追加したら、このモジュールで import して
+`Base.metadata` に登録する。Alembic の autogenerate は
+ここに登録されたモデルだけを認識する。
+"""
 
 from __future__ import annotations
 
-__all__ = ["__version__"]
+from app.models.base import Base
+from app.models.scan_host_quarantine import ScanHostQuarantine
+from app.models.scan_job import ScanJob, ScanJobEvent
 
-__version__ = "0.1.0"
+__all__ = ["Base", "ScanHostQuarantine", "ScanJob", "ScanJobEvent"]
