@@ -5,17 +5,21 @@
 - 接続 URL はパスワードを伏せた形でのみログへ出す
 - 例外は握り潰さずログに残し、呼び出し側には bool で返す
 - Supavisor / pgbouncer の transaction mode でも動くよう prepared statement を無効化する
+- URL 正規化と接続引数はマイグレーション（Alembic）と共有する
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Final
+import uuid
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
 
@@ -46,6 +50,15 @@ def build_engine_url(raw: str, *, statement_cache_size: int) -> URL:
     return url.update_query_dict({"prepared_statement_cache_size": str(statement_cache_size)})
 
 
+def _new_statement_name() -> str:
+    """pgbouncer / Supavisor 配下でも衝突しない一意な prepared statement 名。
+
+    連番名だと新しい接続が 1 から振り直し、同じバックエンド接続上の
+    既存名と衝突する。
+    """
+    return f"__asyncpg_{uuid.uuid4().hex}__"
+
+
 def build_connect_args(settings: Settings) -> dict[str, object]:
     """asyncpg.connect() が受け付ける形の引数を組み立てる。
 
@@ -56,7 +69,62 @@ def build_connect_args(settings: Settings) -> dict[str, object]:
         "statement_cache_size": settings.db_statement_cache_size,
         "ssl": "require" if settings.db_ssl_required else False,
         "server_settings": {"application_name": _APP_NAME},
+        "prepared_statement_name_func": _new_statement_name,
     }
+
+
+
+def build_migration_url(settings: Settings) -> URL:
+    """マイグレーション用の接続 URL。
+
+    アプリ用と同じ正規化を通すため、生成ロジックは二重実装しない。
+    """
+    return build_engine_url(
+        settings.supabase_db_url,
+        statement_cache_size=settings.db_statement_cache_size,
+    )
+
+
+def build_offline_url(settings: Settings) -> URL:
+    """オフライン SQL 生成用の資格情報なし URL。
+
+    正規化は共通化し、認証情報だけを落とす。
+    これにより `alembic upgrade --sql` の出力にパスワードが現れない。
+    """
+    url = build_migration_url(settings)
+    return URL.create(
+        drivername=url.drivername,
+        host=url.host,
+        port=url.port,
+        database=url.database,
+        query=url.query,
+    )
+
+
+def create_migration_engine(settings: Settings) -> AsyncEngine:
+    """マイグレーション専用エンジン。
+
+    常駐しないためプールは持たせず NullPool を使う。
+    アプリ側の pool_size / max_overflow は流用しない。
+    """
+    return create_async_engine(
+        build_migration_url(settings),
+        poolclass=NullPool,
+        connect_args=build_connect_args(settings),
+    )
+
+
+async def run_with_migration_engine(
+    settings: Settings,
+    callback: Callable[[AsyncConnection], None],
+) -> None:
+    """マイグレーション用エンジンで接続し、成否にかかわらず必ず dispose する。"""
+    engine = create_migration_engine(settings)
+    try:
+        async with engine.connect() as connection:
+            await connection.run_sync(callback)
+    finally:
+        await engine.dispose()
 
 
 class Database:

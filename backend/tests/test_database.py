@@ -112,7 +112,7 @@ def test_prepared_statement_cache_is_disabled(
 
     assert captured["url"].query["prepared_statement_cache_size"] == "0"
     assert captured["connect_args"]["statement_cache_size"] == 0
-    
+
 def test_safe_url_masks_password() -> None:
     database = Database(_settings())
 
@@ -237,9 +237,28 @@ def test_connect_args_match_asyncpg_signature(monkeypatch: pytest.MonkeyPatch) -
 
     Database(_settings())
 
-    accepted = set(inspect.signature(asyncpg.connect).parameters)
-    unknown = set(captured["connect_args"]) - accepted
-    assert unknown == set()
+    # SQLAlchemy 側が消費する引数は asyncpg.connect() には渡らない。
+    consumed_by_sqlalchemy = {"prepared_statement_name_func"}
+    accepted = set(inspect.signature(asyncpg.connect).parameters) | consumed_by_sqlalchemy
+    assert set(captured["connect_args"]) - accepted == set()
+
+
+def test_statement_names_are_unique(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        database_module,
+        "create_async_engine",
+        lambda *args, **kwargs: captured.update(kwargs) or object(),
+    )
+
+    Database(_settings())
+    make_name = captured["connect_args"]["prepared_statement_name_func"]
+
+    first, second = make_name(), make_name()
+    assert first != second
+    assert first.startswith("__asyncpg_")
+    assert len(first) <= 63
+
 
 
 def test_connect_args_use_server_settings_for_app_name(
