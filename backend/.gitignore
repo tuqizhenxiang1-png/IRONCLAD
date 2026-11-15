@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 環境変数
+.env
+.env.*
+!.env.example
+
+# テスト・静的解析
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# エディタ / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
