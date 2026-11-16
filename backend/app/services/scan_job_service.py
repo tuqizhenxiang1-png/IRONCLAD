@@ -27,19 +27,26 @@ from app.models.scan_job import (
     ScanJobActor,
     ScanJobEvent,
 )
+import ipaddress
+import re
+from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
+from sqlalchemy import BigInteger, Float, cast, exists, func, select, update
 from app.services.errors import (
     FenceMismatchError,
     HostQuarantinedError,
     InvalidEventMetadataError,
+    InvalidLeaseTtlError,
     InvalidProfileError,
+    InvalidTargetUrlError,
     InvalidTransitionError,
+    InvalidWorkerIdError,
     JobNotFoundError,
     LeaseExpiredError,
     LeaseOwnerMismatchError,
     ProgressRegressionError,
     TransactionBoundaryError,
 )
-from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
+from app.services.target_normalizer import normalize_host, normalize_target
 from app.services.host_lock import acquire_host_lock
 from app.services.scope_snapshot import ScopeSnapshot
 from app.services.target_normalizer import normalize_target
@@ -51,6 +58,15 @@ ALLOWED_EVENT_TYPES: Final[frozenset[str]] = frozenset(m.value for m in ScanEven
 ALLOWED_ERROR_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
 
 CLAIM_TRANSITION: Final[tuple[str, str]] = ("queued", "validating")
+_WORKER_ID_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_LABEL_PATTERN: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+_TRAILING_DOTS_PATTERN: Final = re.compile(r"\.+$")
+_WHITESPACE_PATTERN: Final = re.compile(r"[\s]")
+_HOST_MARKERS: Final = ("://", "@", "/", "?", "#")
+MIN_LEASE_TTL_SECONDS: Final[int] = 1
+MAX_LEASE_TTL_SECONDS: Final[int] = 3600
+DEFAULT_LEASE_TTL_SECONDS: Final[int] = 120
+
 
 TRANSITIONS: Final[dict[tuple[str, str], tuple[str, frozenset[str]]]] = {
     ("queued", "cancelled"): ("scan_cancelled", frozenset({"scan_cancelled"})),
@@ -420,6 +436,233 @@ async def update_progress(
             )
         )
         await session.flush()
+        if owns:
+            await session.commit()
+    except BaseException:
+        if owns:
+            await session.rollback()
+        raise
+
+    return await _fresh(session, job_id)
+
+def _validate_worker_id(worker_id: Any) -> str:
+    if not isinstance(worker_id, str) or _WORKER_ID_PATTERN.fullmatch(worker_id) is None:
+        raise InvalidWorkerIdError(f"invalid worker_id: {worker_id!r}")
+    return worker_id
+
+
+def _validate_lease_ttl(lease_ttl_seconds: Any) -> int:
+    if isinstance(lease_ttl_seconds, bool) or not isinstance(lease_ttl_seconds, int):
+        raise InvalidLeaseTtlError(
+            f"lease_ttl_seconds must be int: {lease_ttl_seconds!r}"
+        )
+    if not MIN_LEASE_TTL_SECONDS <= lease_ttl_seconds <= MAX_LEASE_TTL_SECONDS:
+        raise InvalidLeaseTtlError(
+            f"lease_ttl_seconds must be {MIN_LEASE_TTL_SECONDS}..{MAX_LEASE_TTL_SECONDS}"
+        )
+    return lease_ttl_seconds
+
+
+def _validate_normalized_host(host: str) -> str:
+    """normalize_host() の戻り値を検証する。前段の文字種制限は行わない。"""
+    if not host:
+        raise InvalidTargetUrlError("empty target_host")
+    if "[" in host or "]" in host:
+        raise InvalidTargetUrlError(f"bracketed host remains: {host}")
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+
+    if address is not None:
+        if isinstance(address, ipaddress.IPv6Address) and address.compressed != host:
+            raise InvalidTargetUrlError(f"IPv6 is not compressed: {host}")
+        return host
+
+    if ":" in host:
+        raise InvalidTargetUrlError(f"unparsable host: {host}")
+    if len(host) > 253:
+        raise InvalidTargetUrlError("target_host too long")
+    for label in host.split("."):
+        if not label or len(label) > 63 or _LABEL_PATTERN.fullmatch(label) is None:
+            raise InvalidTargetUrlError(f"invalid host label: {label!r}")
+    return host
+
+
+def _normalize_target_host(target_host: Any) -> str | None:
+    """ホスト名・IPv4・IPv6 を受け付け、正規化したホストを返す。
+
+    URL は受け付けない。IDNA 変換・小文字化・末尾ドット除去・IPv6 圧縮は
+    normalize_host() に委ねる。
+    """
+    if target_host is None:
+        return None
+    if not isinstance(target_host, str):
+        raise InvalidTargetUrlError(f"invalid target_host: {target_host!r}")
+
+    value = target_host.strip()
+    if not value:
+        raise InvalidTargetUrlError("empty target_host")
+    if _WHITESPACE_PATTERN.search(value):
+        raise InvalidTargetUrlError(f"target_host contains whitespace: {value!r}")
+    for marker in _HOST_MARKERS:
+        if marker in value:
+            raise InvalidTargetUrlError(f"target_host is not a bare host: {value!r}")
+
+    trailing = _TRAILING_DOTS_PATTERN.search(value)
+    if trailing is not None and len(trailing.group(0)) >= 2:
+        raise InvalidTargetUrlError(f"target_host has multiple trailing dots: {value!r}")
+
+    if value.startswith("[") and value.endswith("]"):
+        try:
+            ipaddress.IPv6Address(value[1:-1])
+        except ValueError as exc:
+            raise InvalidTargetUrlError(f"invalid bracketed IPv6: {value!r}") from exc
+    elif ":" in value:
+        try:
+            ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise InvalidTargetUrlError(f"target_host has a port: {value!r}") from exc
+
+    try:
+        normalized = normalize_host(value)
+    except InvalidTargetUrlError:
+        raise
+    except ValueError as exc:
+        raise InvalidTargetUrlError(f"invalid target_host: {value!r}") from exc
+
+    return _validate_normalized_host(normalized)
+
+
+async def _is_host_quarantined(session: AsyncSession, target_host: str) -> bool:
+    row = (
+        await session.execute(
+            select(ScanHostQuarantine.target_host).where(
+                ScanHostQuarantine.target_host == target_host
+            )
+        )
+    ).first()
+    return row is not None
+
+
+async def claim_next_job(
+    session: AsyncSession,
+    *,
+    worker_id: str,
+    lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    target_host: str | None = None,
+    commit: bool | None = None,
+) -> ScanJob | None:
+    """queued のジョブを 1 件だけ取得し、リースを取得して validating へ進める。
+
+    順序は Job 行ロック -> Host Advisory Lock -> Quarantine 再確認 -> Lease UPDATE。
+    候補が無い、または隔離中なら None を返す。
+    """
+    worker = _validate_worker_id(worker_id)
+    ttl = _validate_lease_ttl(lease_ttl_seconds)
+    host = _normalize_target_host(target_host)
+
+    owns = _resolve_commit(session, commit)
+    try:
+        conditions = [
+            ScanJob.status == "queued",
+            ScanJob.lease_owner.is_(None),
+            ~exists().where(
+                ScanHostQuarantine.target_host == ScanJob.target_host
+            ),
+        ]
+        if host is not None:
+            conditions.append(ScanJob.target_host == host)
+
+        candidate = (
+            await session.execute(
+                select(ScanJob)
+                .where(*conditions)
+                .order_by(ScanJob.created_at.asc(), ScanJob.id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalars().first()
+        if candidate is None:
+            if owns:
+                await session.commit()
+            return None
+
+        job_id = candidate.id
+        job_host = candidate.target_host
+
+        await acquire_host_lock(session, job_host)
+
+        if await _is_host_quarantined(session, job_host):
+            if owns:
+                await session.commit()
+            return None
+
+        result = await session.execute(
+            update(ScanJob)
+            .where(
+                ScanJob.id == job_id,
+                ScanJob.status == "queued",
+                ScanJob.lease_owner.is_(None),
+                ~exists().where(
+                    ScanHostQuarantine.target_host == ScanJob.target_host
+                ),
+            )
+            .values(
+                status="validating",
+                lease_owner=worker,
+                lease_expires_at=func.now()
+                + func.make_interval(0, 0, 0, 0, 0, 0, cast(ttl, Float)),
+                fence=ScanJob.fence + 1,
+                row_version=ScanJob.row_version + 1,
+                started_at=func.now(),
+            )
+            .returning(ScanJob.fence)
+            .execution_options(synchronize_session=False)
+        )
+        claimed = result.first()
+        if claimed is None:
+            # 行ロック保持中なので状態は動かない。0 件は Quarantine 追加のみ。
+            existing = (
+                await session.execute(select(ScanJob.id).where(ScanJob.id == job_id))
+            ).first()
+            if existing is None:
+                raise JobNotFoundError(str(job_id))
+            if owns:
+                await session.commit()
+            return None
+
+        new_fence = claimed[0]
+
+        session.add(
+            ScanJobEvent(
+                job_id=job_id,
+                event_type="lease_acquired",
+                from_status="queued",
+                to_status="validating",
+                actor="worker",
+                fence=new_fence,
+                event_metadata=validate_metadata(
+                    "lease_acquired", {"worker": worker, "fence": new_fence}
+                ),
+            )
+        )
+        session.add(
+            ScanJobEvent(
+                job_id=job_id,
+                event_type="validation_started",
+                from_status="validating",
+                to_status="validating",
+                actor="worker",
+                fence=new_fence,
+                event_metadata=validate_metadata(
+                    "validation_started", {"target_host": job_host}
+                ),
+            )
+        )
+        await session.flush()
+
         if owns:
             await session.commit()
     except BaseException:

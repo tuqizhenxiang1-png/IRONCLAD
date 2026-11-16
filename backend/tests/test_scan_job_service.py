@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -11,20 +12,39 @@ from sqlalchemy import select, text
 
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
+from app.services import scan_job_service
 from app.services.errors import (
     FenceMismatchError,
+    HostLockTimeoutError,
     HostQuarantinedError,
+    InvalidEventMetadataError,
+    InvalidLeaseTtlError,
     InvalidProfileError,
+    InvalidTargetUrlError,
     InvalidTransitionError,
+    InvalidWorkerIdError,
     LeaseExpiredError,
     LeaseOwnerMismatchError,
     ProgressRegressionError,
     ScopeViolationError,
     TransactionBoundaryError,
 )
-from app.services.scan_job_service import create_job, transition_job, update_progress
+from app.services.scan_job_service import (
+    claim_next_job,
+    create_job,
+    transition_job,
+    update_progress,
+)
 from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
-from tests.conftest import pg_session, purge_host, run_pg
+from app.services.target_normalizer import normalize_host
+from tests.conftest import (
+    create_queued_job,
+    new_host,
+    pg_session,
+    purge_host,
+    run_pg,
+)
+
 
 WORKER = "worker-1"
 OTHER_WORKER = "worker-2"
@@ -32,6 +52,15 @@ OTHER_WORKER = "worker-2"
 
 def _host() -> str:
     return f"t{uuid.uuid4().hex[:12]}.example.com"
+async def _set_created_at(
+    session: Any, job_id: uuid.UUID, value: datetime
+    ) -> None:
+    """Claim の順序を実行時刻に依存させないため created_at を固定する。"""
+    await session.execute(
+        text("UPDATE scan_jobs SET created_at = :value WHERE id = :id"),
+        {"value": value, "id": job_id},
+    )
+    await session.flush()
 
 
 def _scope(host: str, *, path: str = "/") -> ScopeSnapshot:
@@ -902,4 +931,626 @@ def test_current_stage_is_reflected_in_returned_object() -> None:
             assert returned.current_stage == "analyze"
             await purge_host(session, job.target_host)
 
-    run_pg(scenario)    
+    run_pg(scenario)
+# --- Claim ---
+
+
+@pytest.mark.integration
+def test_claim_next_job_claims_queued_job() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=job.target_host
+            )
+            assert claimed is not None
+            assert claimed.id == job.id
+            assert claimed.status == "validating"
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_sets_lease_expiry_from_db_clock() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            claimed = await claim_next_job(
+                session,
+                worker_id=WORKER,
+                lease_ttl_seconds=60,
+                target_host=job.target_host,
+            )
+            assert claimed is not None
+            assert claimed.lease_owner == WORKER
+            assert claimed.lease_expires_at is not None
+            assert claimed.started_at is not None
+            remaining = (
+                await session.execute(
+                    text(
+                        "SELECT EXTRACT(EPOCH FROM lease_expires_at - now()) "
+                        "FROM scan_jobs WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+            ).scalar_one()
+            assert 55 <= float(remaining) <= 65
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_increments_fence() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            assert job.fence == 0
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=job.target_host
+            )
+            assert claimed is not None
+            assert claimed.fence == 1
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_increments_row_version() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            assert job.row_version == 0
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=job.target_host
+            )
+            assert claimed is not None
+            assert claimed.row_version == 1
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_records_lease_and_validation_events() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await claim_next_job(session, worker_id=WORKER, target_host=job.target_host)
+
+            types = (
+                await session.execute(
+                    select(ScanJobEvent.event_type).where(ScanJobEvent.job_id == job.id)
+                )
+            ).scalars().all()
+            assert len(types) == 3
+            assert types.count("job_created") == 1
+            assert types.count("lease_acquired") == 1
+            assert types.count("validation_started") == 1
+
+            acquired = (
+                await session.execute(
+                    select(ScanJobEvent).where(
+                        ScanJobEvent.job_id == job.id,
+                        ScanJobEvent.event_type == "lease_acquired",
+                    )
+                )
+            ).scalar_one()
+            assert acquired.from_status == "queued"
+            assert acquired.to_status == "validating"
+            assert acquired.actor == "worker"
+            assert acquired.fence == 1
+            assert acquired.event_metadata == {"worker": WORKER, "fence": 1}
+
+            started = (
+                await session.execute(
+                    select(ScanJobEvent).where(
+                        ScanJobEvent.job_id == job.id,
+                        ScanJobEvent.event_type == "validation_started",
+                    )
+                )
+            ).scalar_one()
+            assert started.from_status == "validating"
+            assert started.to_status == "validating"
+            assert started.actor == "worker"
+            assert started.fence == 1
+            assert started.event_metadata == {"target_host": job.target_host}
+
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_skips_non_queued_job() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await session.execute(
+                text("UPDATE scan_jobs SET status = 'running' WHERE id = :id"),
+                {"id": job.id},
+            )
+            await session.flush()
+            assert (
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job.target_host
+                )
+                is None
+            )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_skips_already_leased_job() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await session.execute(
+                text(
+                    "UPDATE scan_jobs SET lease_owner = :w, "
+                    "lease_expires_at = now() + interval '60 seconds' WHERE id = :id"
+                ),
+                {"w": OTHER_WORKER, "id": job.id},
+            )
+            await session.flush()
+            assert (
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job.target_host
+                )
+                is None
+            )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_skips_quarantined_host() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            blocked = await create_queued_job(session)
+            session.add(
+                ScanHostQuarantine(
+                    target_host=blocked.target_host,
+                    job_id=blocked.id,
+                    reason="LEASE_EXPIRED",
+                )
+            )
+            await session.flush()
+            assert (
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=blocked.target_host
+                )
+                is None
+            )
+            await purge_host(session, blocked.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_ignores_quarantined_oldest_job() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            blocked = await create_queued_job(session)
+            await _set_created_at(
+                session, blocked.id, datetime(1960, 1, 1, tzinfo=timezone.utc)
+            )
+
+            session.add(
+                ScanHostQuarantine(
+                    target_host=blocked.target_host,
+                    job_id=blocked.id,
+                    reason="LEASE_EXPIRED",
+                )
+            )
+            await session.flush()
+
+            healthy = await create_queued_job(session)
+            await _set_created_at(
+                session, healthy.id, datetime(1960, 1, 2, tzinfo=timezone.utc)
+            )
+
+            older = (
+                await session.execute(
+                    select(ScanJob.id)
+                    .where(
+                        ScanJob.status == "queued",
+                        ScanJob.lease_owner.is_(None),
+                        ScanJob.id != blocked.id,
+                        ScanJob.id != healthy.id,
+                        ScanJob.created_at < text("TIMESTAMPTZ '1960-01-02'"),
+                    )
+                )
+            ).scalars().all()
+            assert older == [], f"より古い queued ジョブが残留している: {older}"
+
+            claimed = await claim_next_job(session, worker_id=WORKER)
+            assert claimed is not None
+            assert claimed.id == healthy.id
+
+            await purge_host(session, blocked.target_host)
+            await purge_host(session, healthy.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_filters_by_target_host() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            first = await create_queued_job(session, oldest=True)
+            second = await create_queued_job(session)
+
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=second.target_host
+            )
+            assert claimed is not None
+            assert claimed.id == second.id
+
+            await purge_host(session, first.target_host)
+            await purge_host(session, second.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_without_target_host_uses_oldest() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            oldest = await create_queued_job(session, oldest=True)
+            later = await create_queued_job(session)
+
+            claimed = await claim_next_job(session, worker_id=WORKER)
+            assert claimed is not None
+            assert claimed.id == oldest.id
+            assert claimed.target_host == oldest.target_host
+
+            await purge_host(session, oldest.target_host)
+            await purge_host(session, later.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("worker_id", ["", "a" * 65, "bad id", "bad/id", None, 123])
+def test_claim_rejects_invalid_worker_id(worker_id: Any) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            with pytest.raises(InvalidWorkerIdError):
+                await claim_next_job(session, worker_id=worker_id)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ttl", [0, 3601, -1, True, False, "60", 12.0, None])
+def test_claim_rejects_invalid_ttl(ttl: Any) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            with pytest.raises(InvalidLeaseTtlError):
+                await claim_next_job(session, worker_id=WORKER, lease_ttl_seconds=ttl)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ttl", [1, 3600])
+def test_claim_accepts_ttl_bounds(ttl: int) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, lease_ttl_seconds=ttl, target_host=job.target_host
+            )
+            assert claimed is not None
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://example.com",
+        "https://example.com/",
+        "user@example.com",
+        "example.com:8443",
+        "example.com/p",
+        "example.com?a=1",
+        "example.com#f",
+        "exa mple.com",
+        "-bad.com",
+        "bad-.com",
+        "a..b",
+        "example.com..",
+        "[::1]:80",
+        "[::1",
+        "::1]",
+        "xn--",
+        "a_b.example.com",
+        "",
+        "   ",
+        123,
+    ],
+)
+def test_claim_rejects_invalid_target_host(host: Any) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            with pytest.raises(InvalidTargetUrlError):
+                await claim_next_job(session, worker_id=WORKER, target_host=host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "EXAMPLE.COM",
+        "例え.jp",
+        "192.0.2.10",
+        "::1",
+        "[::1]",
+        "::1:80",
+        "2001:DB8::1",
+        "example.com.",
+    ],
+)
+def test_claim_accepts_valid_target_host(raw: str) -> None:
+    async def scenario() -> None:
+        expected = normalize_host(raw)
+        async with pg_session() as session:
+            job = await create_queued_job(session, host=expected)
+            claimed = await claim_next_job(session, worker_id=WORKER, target_host=raw)
+            assert claimed is not None
+            assert claimed.target_host == expected
+            await purge_host(session, expected)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_propagates_host_lock_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def boom(session: Any, target_host: str, **kwargs: Any) -> None:
+        raise HostLockTimeoutError(target_host)
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            monkeypatch.setattr(scan_job_service, "acquire_host_lock", boom)
+
+            with pytest.raises(HostLockTimeoutError):
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job.target_host
+                )
+
+            stored = (
+                await session.execute(
+                    select(ScanJob.status, ScanJob.lease_owner, ScanJob.fence).where(
+                        ScanJob.id == job.id
+                    )
+                )
+            ).one()
+            assert stored == ("queued", None, 0)
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_update_zero_rows_leaves_job_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def never_quarantined(session: Any, target_host: str) -> bool:
+        return False
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            session.add(
+                ScanHostQuarantine(
+                    target_host=job.target_host, job_id=job.id, reason="LEASE_EXPIRED"
+                )
+            )
+            await session.flush()
+            monkeypatch.setattr(
+                scan_job_service, "_is_host_quarantined", never_quarantined
+            )
+
+            assert (
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job.target_host
+                )
+                is None
+            )
+
+            stored = (
+                await session.execute(
+                    select(
+                        ScanJob.status,
+                        ScanJob.lease_owner,
+                        ScanJob.fence,
+                        ScanJob.row_version,
+                    ).where(ScanJob.id == job.id)
+                )
+            ).one()
+            assert stored == ("queued", None, 0, 0)
+
+            types = (
+                await session.execute(
+                    select(ScanJobEvent.event_type).where(ScanJobEvent.job_id == job.id)
+                )
+            ).scalars().all()
+            assert types == ["job_created"]
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_event_failure_rolls_back_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = scan_job_service.validate_metadata
+
+    def boom(event_type: str, metadata: Any) -> Any:
+        if event_type == "lease_acquired":
+            raise InvalidEventMetadataError("boom")
+        return real(event_type, metadata)
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await session.commit()
+            job_id = job.id
+            job_host = job.target_host
+            monkeypatch.setattr(scan_job_service, "validate_metadata", boom)
+
+            with pytest.raises(InvalidEventMetadataError):
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job_host, commit=False
+                )
+            await session.rollback()
+
+            stored = (
+                await session.execute(
+                    select(ScanJob.status, ScanJob.lease_owner, ScanJob.fence).where(
+                        ScanJob.id == job_id
+                    )
+                )
+            ).one()
+            assert stored == ("queued", None, 0)
+
+            types = (
+                await session.execute(
+                    select(ScanJobEvent.event_type).where(ScanJobEvent.job_id == job_id)
+                )
+            ).scalars().all()
+            assert types == ["job_created"]
+            await purge_host(session, job_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_respects_caller_transaction() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await session.commit()
+            job_id = job.id
+            job_host = job.target_host
+            await session.execute(text("SELECT 1"))
+
+            with pytest.raises(TransactionBoundaryError):
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job_host, commit=True
+                )
+
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=job_host
+            )
+            assert claimed is not None
+            assert claimed.status == "validating"
+            await session.rollback()
+
+            stored = (
+                await session.execute(
+                    select(ScanJob.status, ScanJob.fence).where(ScanJob.id == job_id)
+                )
+            ).one()
+            assert stored == ("queued", 0)
+            await purge_host(session, job_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_commits_when_service_owns_transaction() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            await session.commit()
+
+        async with pg_session() as session:
+            claimed = await claim_next_job(
+                session, worker_id=WORKER, target_host=job.target_host
+            )
+            assert claimed is not None
+
+        async with pg_session() as check:
+            row = await check.get(ScanJob, job.id)
+            assert row is not None
+            assert row.status == "validating"
+            assert row.lease_owner == WORKER
+            await purge_host(check, job.target_host)
+
+    run_pg(scenario)
+
+
+# --- purge_host 回帰 ---
+
+
+@pytest.mark.integration
+def test_purge_host_removes_referencing_quarantine() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            host_a = new_host()
+            host_b = new_host()
+            host_c = new_host()
+
+            job_a = await create_queued_job(session, host=host_a)
+            job_c = await create_queued_job(session, host=host_c)
+
+            session.add_all(
+                [
+                    ScanHostQuarantine(
+                        target_host=host_a, job_id=job_a.id, reason="LEASE_EXPIRED"
+                    ),
+                    ScanHostQuarantine(
+                        target_host=host_b, job_id=job_a.id, reason="LEASE_EXPIRED"
+                    ),
+                    ScanHostQuarantine(
+                        target_host=host_c, job_id=job_c.id, reason="LEASE_EXPIRED"
+                    ),
+                ]
+            )
+            await session.flush()
+
+            await purge_host(session, host_a)
+
+            remaining_jobs = (
+                await session.execute(
+                    select(ScanJob.id).where(ScanJob.id.in_([job_a.id, job_c.id]))
+                )
+            ).scalars().all()
+            assert remaining_jobs == [job_c.id]
+
+            remaining_events = (
+                await session.execute(
+                    select(ScanJobEvent.job_id).where(
+                        ScanJobEvent.job_id.in_([job_a.id, job_c.id])
+                    )
+                )
+            ).scalars().all()
+            assert remaining_events == [job_c.id]
+
+            quarantine_hosts = (
+                await session.execute(
+                    select(ScanHostQuarantine.target_host).where(
+                        ScanHostQuarantine.target_host.in_([host_a, host_b, host_c])
+                    )
+                )
+            ).scalars().all()
+            assert sorted(quarantine_hosts) == sorted([host_c])
+
+            await purge_host(session, host_b)
+            await purge_host(session, host_c)
+
+    run_pg(scenario)

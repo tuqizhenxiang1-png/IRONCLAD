@@ -57,3 +57,10 @@ class InvalidEventMetadataError(ScanJobServiceError):
 
 class TransactionBoundaryError(ScanJobServiceError):
     """トランザクション所有の指定が矛盾している。"""
+
+class InvalidWorkerIdError(ScanJobServiceError):
+    """worker_id の形式が不正。"""
+
+
+class InvalidLeaseTtlError(ScanJobServiceError):
+    """リース TTL の型または範囲が不正。"""

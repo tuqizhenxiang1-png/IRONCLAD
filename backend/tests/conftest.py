@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
+from sqlalchemy import delete, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
-
+from app.services.scan_job_service import create_job
+from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
 class FakeDatabase:
     """`Database` の最小互換フェイク。"""
 
@@ -73,15 +78,88 @@ async def pg_session() -> AsyncIterator[AsyncSession]:
 
 
 async def purge_host(session: AsyncSession, host: str) -> None:
+    """対象ホストの Job と、それを参照する Quarantine を削除する。
+
+    ScanHostQuarantine.job_id は ON DELETE RESTRICT のため、参照元を先に消す。
+    削除対象は先に確定させ、再評価しない。
+    """
     job_ids = (
         await session.execute(select(ScanJob.id).where(ScanJob.target_host == host))
     ).scalars().all()
+
+    quarantine_hosts = (
+        await session.execute(
+            select(ScanHostQuarantine.target_host).where(
+                or_(
+                    ScanHostQuarantine.target_host == host,
+                    ScanHostQuarantine.job_id.in_(job_ids),
+                )
+            )
+        )
+    ).scalars().all()
+
     if job_ids:
         await session.execute(
             delete(ScanJobEvent).where(ScanJobEvent.job_id.in_(job_ids))
         )
-    await session.execute(
-        delete(ScanHostQuarantine).where(ScanHostQuarantine.target_host == host)
-    )
-    await session.execute(delete(ScanJob).where(ScanJob.target_host == host))
+    if quarantine_hosts:
+        await session.execute(
+            delete(ScanHostQuarantine).where(
+                ScanHostQuarantine.target_host.in_(quarantine_hosts)
+            )
+        )
+    if job_ids:
+        await session.execute(delete(ScanJob).where(ScanJob.id.in_(job_ids)))
     await session.commit()
+
+
+def new_host() -> str:
+    """テスト専用ホスト。他テストと衝突させない。"""
+    return f"c{uuid.uuid4().hex[:12]}.example.com"
+
+
+def build_scope(host: str) -> ScopeSnapshot:
+    return ScopeSnapshot(
+        allowed_hosts=[host],
+        allowed_cidrs=["0.0.0.0/0", "::/0"],
+        allowed_ports=[80, 443],
+        allowed_paths=["/"],
+        excluded_hosts=[],
+        excluded_cidrs=[],
+        excluded_paths=[],
+        allow_redirects=True,
+        max_redirects=3,
+        allowed_methods=["GET", "HEAD"],
+        limits=ScopeLimits(
+            max_requests=100,
+            max_depth=3,
+            request_timeout_ms=10_000,
+            max_response_bytes=1_000_000,
+        ),
+    )
+
+
+async def create_queued_job(
+    session: AsyncSession, *, host: str | None = None, oldest: bool = False
+) -> ScanJob:
+    """専用ホスト上に queued ジョブを 1 件作る。oldest=True で最古に固定する。"""
+    host = host or new_host()
+    url_host = f"[{host}]" if ":" in host else host
+    job = await create_job(
+        session,
+        target_url=f"https://{url_host}/",
+        scope=build_scope(host),
+        profile="light",
+        commit=False,
+    )
+    if oldest:
+        await session.execute(
+            text(
+                "UPDATE scan_jobs SET created_at = TIMESTAMPTZ '1970-01-01 00:00:00+00' "
+                "WHERE id = :id"
+            ),
+            {"id": job.id},
+        )
+        await session.flush()
+        await session.refresh(job)
+    return job
