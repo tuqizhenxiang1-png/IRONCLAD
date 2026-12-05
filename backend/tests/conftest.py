@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.reaper import reap_expired_job
 from app.services.scan_job_service import create_job
 from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
 class FakeDatabase:
@@ -163,3 +164,33 @@ async def create_queued_job(
         await session.flush()
         await session.refresh(job)
     return job
+
+
+async def create_expired_job(
+    session: AsyncSession, *, status: str = "running", host: str | None = None
+) -> ScanJob:
+    """失効済みリースを持つジョブを作る。status は validating/running/cancelling。"""
+    job = await create_queued_job(session, host=host)
+    await session.execute(
+        text(
+            "UPDATE scan_jobs "
+            "SET status = :status, "
+            "    lease_owner = 'dead-worker', "
+            "    lease_expires_at = now() - interval '1 second', "
+            "    fence = 1, "
+            "    started_at = now() "
+            "WHERE id = :id"
+        ),
+        {"status": status, "id": job.id},
+    )
+    await session.flush()
+    await session.refresh(job)
+    return job
+
+
+async def drain_expired_jobs(session: AsyncSession) -> int:
+    """失効済みジョブを全て処理して空にする。Reaper テストの前提を固定する。"""
+    count = 0
+    while await reap_expired_job(session) is not None:
+        count += 1
+    return count

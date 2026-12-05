@@ -1,0 +1,173 @@
+"""リース失効ジョブの回収（Reaper）。
+
+- 失効したジョブを 1 件ずつ検出し、failed に確定させ、ホストを隔離する
+- 1 回の呼び出しで 1 ジョブ・1 トランザクション
+- ロック順序は Job 行ロック -> Host Advisory Lock（Claim と同順でデッドロック防止）
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Final
+
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
+from app.models.scan_job import ScanJob, ScanJobEvent
+from app.services.event_metadata import validate_metadata
+from app.services.host_lock import acquire_host_lock
+from app.services.scan_job_service import _DURATION_MS, _resolve_commit
+
+EXPIRABLE_STATUSES: Final[frozenset[str]] = frozenset(
+    {"validating", "running", "cancelling"}
+)
+REAPER_BATCH_LIMIT: Final[int] = 20
+
+EXPIRY_REASON_BY_STATUS: Final[dict[str, str]] = {
+    "validating": QuarantineReason.LEASE_EXPIRED.value,
+    "running": QuarantineReason.LEASE_EXPIRED.value,
+    "cancelling": QuarantineReason.CANCEL_UNCONFIRMED.value,
+}
+
+
+async def reap_expired_job(
+    session: AsyncSession,
+    *,
+    commit: bool | None = None,
+) -> uuid.UUID | None:
+    """リースが失効したジョブを 1 件回収し、failed 確定とホスト隔離を行う。
+
+    順序は 候補 SELECT (FOR UPDATE SKIP LOCKED) -> Host Advisory Lock ->
+    Reaper 専用 UPDATE -> 隔離 INSERT (ON CONFLICT DO NOTHING) -> イベント追記。
+
+    対象が無い、または UPDATE が 0 件なら None を返す。
+    `acquire_host_lock` のタイムアウト（HostLockTimeoutError）は再試行対象として
+    そのまま再送出する（owns=True の場合は rollback 済み）。
+    """
+    owns = _resolve_commit(session, commit)
+    try:
+        candidate = (
+            await session.execute(
+                select(
+                    ScanJob.id,
+                    ScanJob.status,
+                    ScanJob.fence,
+                    ScanJob.lease_owner,
+                    ScanJob.target_host,
+                )
+                .where(
+                    ScanJob.status.in_(EXPIRABLE_STATUSES),
+                    ScanJob.lease_owner.is_not(None),
+                    ScanJob.lease_expires_at.is_not(None),
+                    ScanJob.lease_expires_at < func.now(),
+                )
+                .order_by(ScanJob.lease_expires_at.asc(), ScanJob.id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+        ).first()
+        if candidate is None:
+            if owns:
+                await session.commit()
+            return None
+
+        job_id, old_status, old_fence, old_owner, job_host = candidate
+
+        await acquire_host_lock(session, job_host)
+
+        reason = EXPIRY_REASON_BY_STATUS[old_status]
+
+        updated = (
+            await session.execute(
+                update(ScanJob)
+                .where(
+                    ScanJob.id == job_id,
+                    ScanJob.status == old_status,
+                    ScanJob.fence == old_fence,
+                    ScanJob.lease_owner == old_owner,
+                    ScanJob.lease_expires_at < func.now(),
+                )
+                .values(
+                    status="failed",
+                    error_code=reason,
+                    error_message=None,
+                    fence=ScanJob.fence + 1,
+                    row_version=ScanJob.row_version + 1,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    finished_at=func.now(),
+                    duration_ms=_DURATION_MS,
+                    current_stage=None,
+                )
+                .returning(ScanJob.fence)
+                .execution_options(synchronize_session=False)
+            )
+        ).first()
+        if updated is None:
+            if owns:
+                await session.rollback()
+            return None
+
+        inserted = (
+            await session.execute(
+                pg_insert(ScanHostQuarantine)
+                .values(target_host=job_host, job_id=job_id, reason=reason)
+                .on_conflict_do_nothing(index_elements=["target_host"])
+                .returning(ScanHostQuarantine.target_host)
+            )
+        ).first() is not None
+
+        events = [
+            ScanJobEvent(
+                job_id=job_id,
+                event_type="lease_expired",
+                from_status=old_status,
+                to_status="failed",
+                actor="system",
+                fence=old_fence,
+                request_id=None,
+                event_metadata=validate_metadata(
+                    "lease_expired", {"lease_owner": old_owner}
+                ),
+            ),
+            ScanJobEvent(
+                job_id=job_id,
+                event_type="scan_failed",
+                from_status=old_status,
+                to_status="failed",
+                actor="system",
+                fence=old_fence,
+                request_id=None,
+                event_metadata=validate_metadata(
+                    "scan_failed", {"error_code": reason}
+                ),
+            ),
+        ]
+        if inserted:
+            events.append(
+                ScanJobEvent(
+                    job_id=job_id,
+                    event_type="host_quarantined",
+                    from_status=old_status,
+                    to_status=old_status,
+                    actor="system",
+                    fence=old_fence,
+                    request_id=None,
+                    event_metadata=validate_metadata(
+                        "host_quarantined",
+                        {"target_host": job_host, "reason": reason},
+                    ),
+                )
+            )
+
+        session.add_all(events)
+        await session.flush()
+        if owns:
+            await session.commit()
+        return job_id
+    except BaseException:
+        if owns:
+            await session.rollback()
+        raise
