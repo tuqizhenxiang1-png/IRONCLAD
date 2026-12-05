@@ -13,10 +13,12 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import uuid
 from typing import Any, Final
 
-from sqlalchemy import BigInteger, func, select, update
+from sqlalchemy import BigInteger, Float, cast, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import ScanHostQuarantine
@@ -27,10 +29,6 @@ from app.models.scan_job import (
     ScanJobActor,
     ScanJobEvent,
 )
-import ipaddress
-import re
-from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
-from sqlalchemy import BigInteger, Float, cast, exists, func, select, update
 from app.services.errors import (
     FenceMismatchError,
     HostQuarantinedError,
@@ -46,10 +44,10 @@ from app.services.errors import (
     ProgressRegressionError,
     TransactionBoundaryError,
 )
-from app.services.target_normalizer import normalize_host, normalize_target
+from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
 from app.services.host_lock import acquire_host_lock
 from app.services.scope_snapshot import ScopeSnapshot
-from app.services.target_normalizer import normalize_target
+from app.services.target_normalizer import normalize_host, normalize_target
 
 VALID_PROFILES: Final[frozenset[str]] = frozenset({"light", "standard", "deep"})
 TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"cancelled", "completed", "failed"})
@@ -558,6 +556,20 @@ async def claim_next_job(
 
     順序は Job 行ロック -> Host Advisory Lock -> Quarantine 再確認 -> Lease UPDATE。
     候補が無い、または隔離中なら None を返す。
+
+    `target_host` はテストで自ホストに限定するための任意フィルタ。正規化済み
+    ホストと一致するジョブだけを対象にする。None なら全ホスト。URL は受け付けず、
+    ポート付きも受け付けない。`::1:80` は IPv6 アドレスとして解釈され、
+    「`::1` のポート 80」ではない。
+
+    走査開始時点の安全性は本関数では保証しない。Worker は最初のネットワーク
+    アクセス（DNS 解決を含む）の前に、ホストアドバイザリロックを保持したまま
+    隔離・status・fence・lease_owner・lease_expires_at を再確認すること。
+    確認後もロックを保持したまま最初のリクエストを完了させ、その後 commit して
+    解放する。走査途中の隔離検知は Heartbeat 側の責務。
+
+    `started_at` は本関数で now() を設定する。そのため `duration_ms` は
+    リース取得から終端までの時間となり、検証フェーズの所要時間を含む。
     """
     worker = _validate_worker_id(worker_id)
     ttl = _validate_lease_ttl(lease_ttl_seconds)

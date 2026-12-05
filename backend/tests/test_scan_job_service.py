@@ -1344,9 +1344,11 @@ def test_claim_propagates_host_lock_timeout(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.integration
-def test_claim_update_zero_rows_leaves_job_untouched(
+def test_claim_select_guard_excludes_quarantined_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """候補 SELECT の NOT EXISTS で弾かれ、早期 return する経路。"""
+
     async def never_quarantined(session: Any, target_host: str) -> bool:
         return False
 
@@ -1359,6 +1361,64 @@ def test_claim_update_zero_rows_leaves_job_untouched(
                 )
             )
             await session.flush()
+            monkeypatch.setattr(
+                scan_job_service, "_is_host_quarantined", never_quarantined
+            )
+
+            assert (
+                await claim_next_job(
+                    session, worker_id=WORKER, target_host=job.target_host
+                )
+                is None
+            )
+
+            stored = (
+                await session.execute(
+                    select(
+                        ScanJob.status,
+                        ScanJob.lease_owner,
+                        ScanJob.fence,
+                        ScanJob.row_version,
+                    ).where(ScanJob.id == job.id)
+                )
+            ).one()
+            assert stored == ("queued", None, 0, 0)
+
+            types = (
+                await session.execute(
+                    select(ScanJobEvent.event_type).where(ScanJobEvent.job_id == job.id)
+                )
+            ).scalars().all()
+            assert types == ["job_created"]
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_update_zero_rows_leaves_job_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SELECT 後・UPDATE 前に隔離行が入り、UPDATE が 0 件になる経路。"""
+    job_id_holder: list[uuid.UUID] = []
+
+    async def insert_quarantine(session: Any, target_host: str, **kwargs: Any) -> None:
+        session.add(
+            ScanHostQuarantine(
+                target_host=target_host, job_id=job_id_holder[0], reason="LEASE_EXPIRED"
+            )
+        )
+        await session.flush()
+
+    async def never_quarantined(session: Any, target_host: str) -> bool:
+        return False
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_queued_job(session)
+            job_id_holder.append(job.id)
+
+            monkeypatch.setattr(scan_job_service, "acquire_host_lock", insert_quarantine)
             monkeypatch.setattr(
                 scan_job_service, "_is_host_quarantined", never_quarantined
             )
