@@ -4,6 +4,7 @@
 - Enum の自動 CHECK は名前が命名規則を通らないため `create_constraint=False` とし、
   マイグレーションと同名の CHECK を明示的に定義する
 - `metadata` は `DeclarativeBase.metadata` と衝突するため属性名を `event_metadata` にする
+- 到達状況は 3 つの件数で保持する。`progress` はそこから導出する表示値
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ class ScanJobStatus(StrEnum):
     CANCELLING = "cancelling"
     CANCELLED = "cancelled"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
 
 
@@ -66,6 +68,7 @@ class ScanErrorCode(StrEnum):
     SCANNER_ERROR = "SCANNER_ERROR"
     LEASE_EXPIRED = "LEASE_EXPIRED"
     CANCEL_UNCONFIRMED = "CANCEL_UNCONFIRMED"
+    USER_CANCELLED = "USER_CANCELLED"
     INTERNAL = "INTERNAL"
 
 
@@ -80,6 +83,7 @@ class ScanEventType(StrEnum):
     CANCELLATION_REQUESTED = "cancellation_requested"
     SCAN_CANCELLED = "scan_cancelled"
     SCAN_COMPLETED = "scan_completed"
+    SCAN_PARTIAL = "scan_partial"
     SCAN_FAILED = "scan_failed"
     LEASE_ACQUIRED = "lease_acquired"
     LEASE_RENEWED = "lease_renewed"
@@ -103,15 +107,6 @@ STATUS_ENUM: Final[Enum] = Enum(
     create_constraint=False,
     length=20,
     name="scan_job_status",
-    values_callable=_values,
-)
-
-SCANNER_ENUM: Final[Enum] = Enum(
-    ScannerType,
-    native_enum=False,
-    create_constraint=False,
-    length=16,
-    name="scanner_type",
     values_callable=_values,
 )
 
@@ -182,6 +177,15 @@ class ScanJob(Base):
     progress: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, server_default=text("0")
     )
+    planned_url_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    processed_url_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    unreached_url_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     current_stage: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -214,11 +218,19 @@ class ScanJob(Base):
         PrimaryKeyConstraint("id", name="pk_scan_jobs"),
         CheckConstraint(
             "status IN ('queued','validating','running','cancelling',"
-            "'cancelled','completed','failed')",
+            "'cancelled','completed','partial','failed')",
             name="scan_job_status",
         ),
         CheckConstraint("progress BETWEEN 0 AND 100", name="progress_range"),
         CheckConstraint("fence >= 0", name="fence_non_negative"),
+        CheckConstraint(
+            "processed_url_count <= planned_url_count",
+            name="processed_within_planned",
+        ),
+        CheckConstraint(
+            "unreached_url_count <= processed_url_count",
+            name="unreached_within_processed",
+        ),
         CheckConstraint("scanner_type IN ('builtin')", name="scanner_type"),
         CheckConstraint(
             "scan_profile IN ('light','standard','deep')", name="scan_profile"
@@ -227,7 +239,7 @@ class ScanJob(Base):
         CheckConstraint("char_length(error_message) <= 500", name="error_message_length"),
         CheckConstraint(
             "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
-            "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','INTERNAL')",
+            "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED','INTERNAL')",
             name="scan_error_code",
         ),
         CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),
@@ -263,7 +275,7 @@ class ScanJob(Base):
             ),
         ),
         Index("ix_scan_jobs_owner_created", "owner_id", desc("created_at")),
-        Index("ix_scan_jobs_org_created", "organization_id", desc("created_at")),
+        Index("ix_scan_jobs_org_created", "organization_id", "created_at", "id"),
         Index("ix_scan_jobs_target_host", "target_host", desc("created_at")),
     )
 
@@ -307,9 +319,9 @@ class ScanJobEvent(Base):
         CheckConstraint(
             "event_type IN ('job_created','validation_started','validation_passed',"
             "'validation_failed','scan_started','progress_updated','stage_changed',"
-            "'cancellation_requested','scan_cancelled','scan_completed','scan_failed',"
-            "'lease_acquired','lease_renewed','lease_expired','lease_invalidated',"
-            "'host_quarantined','host_quarantine_released')",
+            "'cancellation_requested','scan_cancelled','scan_completed','scan_partial',"
+            "'scan_failed','lease_acquired','lease_renewed','lease_expired',"
+            "'lease_invalidated','host_quarantined','host_quarantine_released')",
             name="scan_event_type",
         ),
         CheckConstraint(

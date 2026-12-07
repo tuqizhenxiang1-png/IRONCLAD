@@ -18,7 +18,12 @@ import uuid
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
@@ -101,14 +106,14 @@ def build_offline_url(settings: Settings) -> URL:
     )
 
 
-def create_migration_engine(settings: Settings) -> AsyncEngine:
-    """マイグレーション専用エンジン。
-
-    常駐しないためプールは持たせず NullPool を使う。
-    アプリ側の pool_size / max_overflow は流用しない。
-    """
+def create_migration_engine(settings: Settings, *, url: str | None = None) -> AsyncEngine:
+    """マイグレーション専用エンジン。`url` 省略時は共通 URL。"""
     return create_async_engine(
-        build_migration_url(settings),
+        build_migration_url(settings)
+        if url is None
+        else build_engine_url(
+            url, statement_cache_size=settings.db_statement_cache_size
+        ),
         poolclass=NullPool,
         connect_args=build_connect_args(settings),
     )
@@ -130,13 +135,13 @@ async def run_with_migration_engine(
 class Database:
     """接続プールの保持と疎通確認を担う。"""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, url: str | None = None) -> None:
         self._settings = settings
         self._password = ""
         self._safe_url = ""
         self._engine: AsyncEngine | None = None
 
-        raw = settings.supabase_db_url.strip()
+        raw = (url if url is not None else settings.supabase_db_url).strip()
         if not raw:
             logger.info("database_not_configured")
             return
@@ -170,6 +175,13 @@ class Database:
     @property
     def enabled(self) -> bool:
         return self._engine is not None
+
+    def session(self) -> AsyncSession:
+        """セッションを生成する。エンジン未設定なら例外。"""
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("database is not configured")
+        return AsyncSession(engine, expire_on_commit=False)
 
     @property
     def safe_url(self) -> str:

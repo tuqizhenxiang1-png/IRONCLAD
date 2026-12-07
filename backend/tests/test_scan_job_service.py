@@ -32,6 +32,8 @@ from app.services.errors import (
 from app.services.scan_job_service import (
     claim_next_job,
     create_job,
+    renew_lease,
+    request_cancel,
     transition_job,
     update_progress,
 )
@@ -94,7 +96,15 @@ def _job_kwargs(host: str, **overrides: Any) -> dict[str, Any]:
     return base
 
 
-async def _running_job(session: Any, *, progress: int = 0, fence: int = 0) -> ScanJob:
+async def _running_job(
+    session: Any,
+    *,
+    progress: int = 0,
+    fence: int = 0,
+    planned: int = 0,
+    processed: int = 0,
+    unreached: int = 0,
+) -> ScanJob:
     """Claim 未実装のため、running 状態を直接作る。"""
     host = _host()
     job = await create_job(session, **_job_kwargs(host), commit=False)
@@ -102,10 +112,20 @@ async def _running_job(session: Any, *, progress: int = 0, fence: int = 0) -> Sc
         text(
             "UPDATE scan_jobs SET status = 'running', lease_owner = :w, "
             "lease_expires_at = now() + interval '120 seconds', "
-            "fence = :fence, started_at = now(), progress = :progress "
+            "fence = :fence, started_at = now(), progress = :progress, "
+            "planned_url_count = :planned, processed_url_count = :processed, "
+            "unreached_url_count = :unreached "
             "WHERE id = :id"
         ),
-        {"w": WORKER, "id": job.id, "fence": fence, "progress": progress},
+        {
+            "w": WORKER,
+            "id": job.id,
+            "fence": fence,
+            "progress": progress,
+            "planned": planned,
+            "processed": processed,
+            "unreached": unreached,
+        },
     )
     await session.flush()
     await session.refresh(job)
@@ -1612,5 +1632,372 @@ def test_purge_host_removes_referencing_quarantine() -> None:
 
             await purge_host(session, host_b)
             await purge_host(session, host_c)
+
+    run_pg(scenario)
+
+
+# --- S4: 到達件数と partial ---
+
+
+@pytest.mark.integration
+def test_completed_with_all_reached() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=3, processed=3, unreached=0)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="completed",
+                actor="worker",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+            )
+            assert updated.status == "completed"
+            assert updated.progress == 100
+            assert updated.fence == 1
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_completed_rejected_when_unreached_remains() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=3, processed=3, unreached=1)
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="completed",
+                    actor="worker",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_partial_with_unreached() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=3, processed=3, unreached=1)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="partial",
+                actor="worker",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+            )
+            assert updated.status == "partial"
+            assert updated.progress == 100
+            assert updated.fence == 1
+            assert updated.lease_owner is None
+            assert updated.lease_expires_at is None
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_partial_rejected_when_all_reached() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=3, processed=3, unreached=0)
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="partial",
+                    actor="worker",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_partial_records_event() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=2, processed=2, unreached=1)
+            await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="partial",
+                actor="worker",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+                metadata={"progress": 100},
+            )
+            events = (
+                await session.execute(
+                    select(ScanJobEvent.event_type).where(
+                        ScanJobEvent.job_id == job.id
+                    )
+                )
+            ).scalars().all()
+            assert "scan_partial" in events
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_update_progress_derives_truncated_percent() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=200)
+            updated = await update_progress(
+                session,
+                job_id=job.id,
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=99,
+                planned_url_count=200,
+                processed_url_count=199,
+                unreached_url_count=0,
+            )
+            assert updated.progress == 99
+            assert updated.processed_url_count == 199
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_update_progress_rejects_inconsistent_counts() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=10)
+            with pytest.raises(ProgressRegressionError):
+                await update_progress(
+                    session,
+                    job_id=job.id,
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=60,
+                    planned_url_count=10,
+                    processed_url_count=5,
+                    unreached_url_count=0,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_update_progress_rejects_unreached_over_processed() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=10)
+            with pytest.raises(ProgressRegressionError):
+                await update_progress(
+                    session,
+                    job_id=job.id,
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=10,
+                    planned_url_count=10,
+                    processed_url_count=1,
+                    unreached_url_count=2,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_claim_target_host_accepts_zone_id() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            assert await claim_next_job(
+                session, worker_id=WORKER, target_host="fe80::1%eth0", commit=False
+            ) is None
+            await session.rollback()
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_renew_extends_lease_and_records_event() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+            before = job.lease_expires_at
+
+            renewed = await renew_lease(
+                session,
+                job_id=job.id,
+                expected_fence=1,
+                lease_owner=WORKER,
+                lease_ttl_seconds=240,
+            )
+
+            assert renewed.lease_expires_at > before
+            events = (
+                await session.execute(
+                    select(ScanJobEvent.event_type)
+                    .where(ScanJobEvent.job_id == job.id)
+                    .order_by(ScanJobEvent.id)
+                )
+            ).scalars().all()
+            assert "lease_renewed" in events
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_renew_allows_cancelling_status() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+            await session.execute(
+                text("UPDATE scan_jobs SET status = 'cancelling' WHERE id = :id"),
+                {"id": job.id},
+            )
+
+            renewed = await renew_lease(
+                session, job_id=job.id, expected_fence=1, lease_owner=WORKER
+            )
+
+            assert renewed.status == "cancelling"
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_renew_rejects_fence_mismatch() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=2)
+
+            with pytest.raises(FenceMismatchError):
+                await renew_lease(
+                    session, job_id=job.id, expected_fence=1, lease_owner=WORKER
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_renew_rejects_other_owner() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+
+            with pytest.raises(LeaseOwnerMismatchError):
+                await renew_lease(
+                    session, job_id=job.id, expected_fence=1, lease_owner=OTHER_WORKER
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_renew_rejects_expired_lease() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+            await session.execute(
+                text(
+                    "UPDATE scan_jobs SET lease_expires_at = now() - interval '1 second' "
+                    "WHERE id = :id"
+                ),
+                {"id": job.id},
+            )
+
+            with pytest.raises(LeaseExpiredError):
+                await renew_lease(
+                    session, job_id=job.id, expected_fence=1, lease_owner=WORKER
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_cancel_running_job_sets_cancelling() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+
+            cancelled = await request_cancel(session, job_id=job.id)
+
+            assert cancelled.status == "cancelling"
+            events = (
+                await session.execute(
+                    select(ScanJobEvent.event_type)
+                    .where(ScanJobEvent.job_id == job.id)
+                    .order_by(ScanJobEvent.id)
+                )
+            ).scalars().all()
+            assert "cancellation_requested" in events
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_cancel_queued_job_cancels_directly() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_job(session, **_job_kwargs(_host()))
+
+            cancelled = await request_cancel(session, job_id=job.id)
+
+            assert cancelled.status == "cancelled"
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_cancel_is_idempotent_while_cancelling() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, fence=1)
+            await request_cancel(session, job_id=job.id)
+
+            again = await request_cancel(session, job_id=job.id)
+
+            assert again.status == "cancelling"
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_cancel_terminal_job_raises() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await create_job(session, **_job_kwargs(_host()))
+            await session.execute(
+                text("UPDATE scan_jobs SET status = 'completed' WHERE id = :id"),
+                {"id": job.id},
+            )
+
+            with pytest.raises(InvalidTransitionError):
+                await request_cancel(session, job_id=job.id)
+            await purge_host(session, job.target_host)
 
     run_pg(scenario)

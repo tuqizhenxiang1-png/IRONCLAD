@@ -19,6 +19,7 @@ from app.models.scan_job import ScanJob, ScanJobEvent
 from app.services.event_metadata import validate_metadata
 from app.services.host_lock import acquire_host_lock
 from app.services.scan_job_service import _DURATION_MS, _resolve_commit
+from app.services.target_normalizer import normalize_host
 
 EXPIRABLE_STATUSES: Final[frozenset[str]] = frozenset(
     {"validating", "running", "cancelling"}
@@ -35,6 +36,7 @@ EXPIRY_REASON_BY_STATUS: Final[dict[str, str]] = {
 async def reap_expired_job(
     session: AsyncSession,
     *,
+    target_host: str | None = None,
     commit: bool | None = None,
 ) -> uuid.UUID | None:
     """リースが失効したジョブを 1 件回収し、failed 確定とホスト隔離を行う。
@@ -48,6 +50,15 @@ async def reap_expired_job(
     """
     owns = _resolve_commit(session, commit)
     try:
+        conditions = [
+            ScanJob.status.in_(EXPIRABLE_STATUSES),
+            ScanJob.lease_owner.is_not(None),
+            ScanJob.lease_expires_at.is_not(None),
+            ScanJob.lease_expires_at < func.now(),
+        ]
+        if target_host is not None:
+            conditions.append(ScanJob.target_host == normalize_host(target_host))
+
         candidate = (
             await session.execute(
                 select(
@@ -57,12 +68,7 @@ async def reap_expired_job(
                     ScanJob.lease_owner,
                     ScanJob.target_host,
                 )
-                .where(
-                    ScanJob.status.in_(EXPIRABLE_STATUSES),
-                    ScanJob.lease_owner.is_not(None),
-                    ScanJob.lease_expires_at.is_not(None),
-                    ScanJob.lease_expires_at < func.now(),
-                )
+                .where(*conditions)
                 .order_by(ScanJob.lease_expires_at.asc(), ScanJob.id.asc())
                 .limit(1)
                 .with_for_update(skip_locked=True)

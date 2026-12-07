@@ -1,0 +1,368 @@
+"""Worker 本体。
+
+Claim Loop と Reaper Loop を 1 プロセスの独立タスクとして動かす。
+各ループは独立セッションを持ち、例外を他方へ波及させない。
+起動時は Reaper を先行実行してから両ループを開始する。
+FastAPI の lifespan には載せない。
+
+スキャン本体は差し替え可能にし、既定はネットワークなしの段階実行（D7=a）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+import signal
+import socket
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Final
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from app.core.config import get_settings
+from app.core.database import create_migration_engine
+from app.models.scan_job import ScanJob
+from app.services.errors import (
+    FenceMismatchError,
+    InvalidTransitionError,
+    JobNotFoundError,
+    LeaseExpiredError,
+    LeaseOwnerMismatchError,
+    ScanJobServiceError,
+    ScopeViolationError,
+)
+from app.services.ip_gate import resolve_addresses, verify_resolved_ips
+from app.services.reaper import REAPER_BATCH_LIMIT, reap_expired_job
+from app.services.scan_job_service import (
+    claim_next_job,
+    renew_lease,
+    transition_job,
+    update_progress,
+)
+from app.services.scope_snapshot import ScopeSnapshot
+from app.services.start_gate import RESOLVE_TIMEOUT_SECONDS
+
+logger = logging.getLogger(__name__)
+
+HEARTBEAT_SECONDS: Final[float] = 40.0
+IDLE_SLEEP_SECONDS: Final[float] = 1.0
+IDLE_SLEEP_MAX_SECONDS: Final[float] = 10.0
+REAP_INTERVAL_SECONDS: Final[float] = 15.0
+STUB_STAGE_SECONDS: Final[float] = 0.05
+STAGES: Final[tuple[str, ...]] = ("resolve", "connect", "fetch", "analyze", "report")
+_STAGE_STEP: Final[int] = 100 // (len(STAGES) + 1)
+
+Updater = Callable[[int, str], Awaitable[None]]
+Scanner = Callable[[ScanJob, ScopeSnapshot, Updater, asyncio.Event], Awaitable[int]]
+Resolver = Callable[[str, int], Awaitable[list[str]]]
+
+_LOST_LEASE = (
+    LeaseExpiredError,
+    LeaseOwnerMismatchError,
+    FenceMismatchError,
+    JobNotFoundError,
+    InvalidTransitionError,
+)
+
+
+async def _stub_scan(
+    job: ScanJob, scope: ScopeSnapshot, update: Updater, cancel: asyncio.Event
+) -> int:
+    """段階を進めるだけの疑似スキャン。最後の進捗を返す。"""
+    progress = 0
+    for stage in STAGES:
+        if cancel.is_set():
+            return progress
+        await asyncio.sleep(STUB_STAGE_SECONDS)
+        progress = min(99, progress + _STAGE_STEP)
+        await update(progress, stage)
+    return progress
+
+
+def _effective_port(job: ScanJob) -> int:
+    if job.target_port is not None:
+        return job.target_port
+    return 443 if job.target_url.startswith("https://") else 80
+
+
+class Worker:
+    """1 件ずつ claim して実行する。ループ制御は呼び出し側。"""
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        *,
+        worker_id: str,
+        scanner: Scanner = _stub_scan,
+        resolver: Resolver = resolve_addresses,
+        heartbeat_seconds: float = HEARTBEAT_SECONDS,
+    ) -> None:
+        self._engine = engine
+        self._worker_id = worker_id
+        self._scanner = scanner
+        self._resolver = resolver
+        self._heartbeat_seconds = heartbeat_seconds
+
+    async def _transition(
+        self,
+        job_id: uuid.UUID,
+        from_status: str,
+        to_status: str,
+        fence: int,
+        *,
+        event_type: str,
+        metadata: dict[str, object] | None = None,
+        progress: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        async with AsyncSession(self._engine, expire_on_commit=False) as session:
+            await transition_job(
+                session,
+                job_id=job_id,
+                expected_status=from_status,
+                new_status=to_status,
+                actor="worker",
+                expected_fence=fence,
+                event_type=event_type,
+                lease_owner=self._worker_id,
+                progress=progress,
+                error_code=error_code,
+                metadata=metadata,
+            )
+
+    def _updater(self, job_id: uuid.UUID, fence: int) -> Updater:
+        async def update(progress: int, stage: str) -> None:
+            async with AsyncSession(self._engine, expire_on_commit=False) as session:
+                await update_progress(
+                    session,
+                    job_id=job_id,
+                    expected_fence=fence,
+                    lease_owner=self._worker_id,
+                    progress=progress,
+                    stage=stage,
+                )
+
+        return update
+
+    async def _heartbeat(
+        self,
+        job_id: uuid.UUID,
+        fence: int,
+        cancel: asyncio.Event,
+        lease_lost: asyncio.Event,
+    ) -> None:
+        """リース延長と停止要求の監視を兼ねる。"""
+        while True:
+            await asyncio.sleep(self._heartbeat_seconds)
+            try:
+                async with AsyncSession(self._engine, expire_on_commit=False) as session:
+                    job = await renew_lease(
+                        session,
+                        job_id=job_id,
+                        expected_fence=fence,
+                        lease_owner=self._worker_id,
+                    )
+            except _LOST_LEASE:
+                logger.warning("lease_lost job=%s", job_id)
+                lease_lost.set()
+                cancel.set()
+                return
+            if job.status == "cancelling":
+                cancel.set()
+
+    async def _process(self, job: ScanJob) -> None:
+        scope = ScopeSnapshot.model_validate(job.scope)
+        job_id, fence = job.id, job.fence
+        cancel = asyncio.Event()
+        lease_lost = asyncio.Event()
+
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(RESOLVE_TIMEOUT_SECONDS):
+                addresses = await self._resolver(
+                    job.target_host, _effective_port(job)
+                )
+            verify_resolved_ips(scope, addresses)
+        except (ScopeViolationError, OSError, TimeoutError) as exc:
+            logger.info("validation_failed job=%s reason=%s", job_id, type(exc).__name__)
+            await self._transition(
+                job_id,
+                "validating",
+                "failed",
+                fence,
+                event_type="validation_failed",
+                error_code="VALIDATION_FAILED",
+                metadata={"error_code": "VALIDATION_FAILED"},
+            )
+            return
+
+        await self._transition(
+            job_id,
+            "validating",
+            "running",
+            fence,
+            event_type="validation_passed",
+            metadata={
+                "target_host": job.target_host,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            },
+        )
+
+        heartbeat = asyncio.create_task(
+            self._heartbeat(job_id, fence, cancel, lease_lost)
+        )
+        try:
+            progress = await self._scanner(
+                job, scope, self._updater(job_id, fence), cancel
+            )
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+
+        if lease_lost.is_set():
+            # 終端化は Reaper が行う。ここで遷移すると二重になる。
+            logger.info("lease_lost_skip_finalize job=%s", job_id)
+            return
+
+        if cancel.is_set():
+            await self._transition(
+                job_id,
+                "cancelling",
+                "cancelled",
+                fence,
+                event_type="scan_cancelled",
+                error_code="USER_CANCELLED",
+                metadata={"error_code": "USER_CANCELLED", "progress": progress},
+            )
+            return
+
+        await self._transition(
+            job_id,
+            "running",
+            "completed",
+            fence,
+            event_type="scan_completed",
+            progress=100,
+            metadata={"progress": 100},
+        )
+
+    async def _fail_safely(self, job_id: uuid.UUID, fence: int) -> None:
+        async with AsyncSession(self._engine) as session:
+            row = (
+                await session.execute(
+                    select(ScanJob.status).where(ScanJob.id == job_id)
+                )
+            ).first()
+            if row is None or row[0] not in ("validating", "running", "cancelling"):
+                return
+            try:
+                await transition_job(
+                    session,
+                    job_id=job_id,
+                    expected_status=row[0],
+                    new_status="failed",
+                    actor="worker",
+                    expected_fence=fence,
+                    event_type="scan_failed",
+                    lease_owner=self._worker_id,
+                    error_code="SCANNER_ERROR",
+                    metadata={"error_code": "SCANNER_ERROR"},
+                )
+            except ScanJobServiceError:
+                await session.rollback()
+
+    async def run_once(self) -> bool:
+        """1 件処理する。対象が無ければ False。"""
+        async with AsyncSession(self._engine, expire_on_commit=False) as session:
+            job = await claim_next_job(session, worker_id=self._worker_id)
+        if job is None:
+            return False
+
+        try:
+            await self._process(job)
+        except Exception:
+            logger.exception("job_failed job=%s", job.id)
+            await self._fail_safely(job.id, job.fence)
+        return True
+
+    async def run_forever(self, stop: asyncio.Event) -> None:
+        delay = IDLE_SLEEP_SECONDS
+        while not stop.is_set():
+            try:
+                worked = await self.run_once()
+            except Exception:
+                logger.exception("claim_loop_error")
+                worked = False
+            if worked:
+                delay = IDLE_SLEEP_SECONDS
+                continue
+            await _sleep_or_stop(stop, delay)
+            delay = min(IDLE_SLEEP_MAX_SECONDS, delay * 2)
+
+
+async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+
+
+async def _reap_batch(engine: AsyncEngine) -> int:
+    processed = 0
+    async with AsyncSession(engine) as session:
+        for _ in range(REAPER_BATCH_LIMIT):
+            if await reap_expired_job(session) is None:
+                break
+            processed += 1
+    return processed
+
+
+async def _reaper_loop(engine: AsyncEngine, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        await _sleep_or_stop(stop, REAP_INTERVAL_SECONDS)
+        if stop.is_set():
+            return
+        try:
+            await _reap_batch(engine)
+        except Exception:
+            logger.exception("reaper_loop_error")
+
+
+def _default_worker_id() -> str:
+    host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname())[:48] or "worker"
+    return f"{host}-{os.getpid()}-{uuid.uuid4().hex[:4]}"
+
+
+async def _amain() -> None:
+    settings = get_settings()
+    engine = create_migration_engine(settings, url=settings.worker_db_url)
+    stop = asyncio.Event()
+    worker = Worker(engine, worker_id=_default_worker_id())
+
+    loop = asyncio.get_running_loop()
+    for name in ("SIGINT", "SIGTERM"):
+        value = getattr(signal, name, None)
+        if value is None:
+            continue
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(value, stop.set)
+
+    try:
+        await _reap_batch(engine)
+        await asyncio.gather(worker.run_forever(stop), _reaper_loop(engine, stop))
+    finally:
+        await engine.dispose()
+
+
+def main() -> int:
+    asyncio.run(_amain())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

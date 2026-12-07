@@ -1,0 +1,283 @@
+"""Worker の実行経路テスト。実 DB 前提、DNS はレゾルバ差し替え。"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.database import create_migration_engine
+from app.models.scan_job import ScanJob, ScanJobEvent
+from app.services.quarantine import release_host
+from app.services.reaper import reap_expired_job
+from app.services.scan_job_service import claim_next_job
+from app.worker import worker as worker_module
+from app.worker.worker import Worker
+from tests.conftest import (
+    create_expired_job,
+    create_queued_job,
+    drain_expired_jobs,
+    pg_session,
+    purge_host,
+    role_session,
+    run_pg,
+)
+
+WORKER = "worker-1"
+
+
+def _host() -> str:
+    return f"w{uuid.uuid4().hex[:10]}.example.com"
+
+
+def _engine():
+    return create_migration_engine(get_settings())
+
+
+async def _fast_scan(job, scope, update, cancel) -> int:
+    await update(50, "fetch")
+    return 50
+
+
+async def _slow_scan(job, scope, update, cancel) -> int:
+    await asyncio.sleep(0.12)
+    return 10
+
+
+async def _public(host: str, port: int) -> list[str]:
+    return ["93.184.216.34"]
+
+
+async def _rejected(host: str, port: int) -> list[str]:
+    return ["169.254.169.254"]
+
+
+async def _events(session, job_id) -> list[str]:
+    return (
+        await session.execute(
+            select(ScanJobEvent.event_type)
+            .where(ScanJobEvent.job_id == job_id)
+            .order_by(ScanJobEvent.id)
+        )
+    ).scalars().all()
+
+
+@pytest.mark.integration
+def test_worker_completes_job() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                assert row.progress == 100
+                events = await _events(owner, job.id)
+                assert "validation_passed" in events
+                assert "scan_completed" in events
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_fails_when_resolved_ip_rejected() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_rejected,
+                    heartbeat_seconds=0.02,
+                )
+                await worker.run_once()
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "failed"
+                assert row.error_code == "VALIDATION_FAILED"
+                assert "validation_failed" in await _events(owner, job.id)
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_stops_on_cancel_request() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(job, scope, update, cancel) -> int:
+                async with AsyncSession(engine) as session:
+                    await session.execute(
+                        text("UPDATE scan_jobs SET status = 'cancelling' WHERE id = :i"),
+                        {"i": job.id},
+                    )
+                    await session.commit()
+                await asyncio.wait_for(cancel.wait(), timeout=5.0)
+                return 40
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                await worker.run_once()
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "cancelled"
+                assert row.error_code == "USER_CANCELLED"
+                assert "scan_cancelled" in await _events(owner, job.id)
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_renews_lease_during_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _host()
+    real_renew = worker_module.renew_lease
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            renewed = asyncio.Event()
+
+            async def tracked_renew(*args, **kwargs):
+                result = await real_renew(*args, **kwargs)
+                renewed.set()
+                return result
+
+            monkeypatch.setattr(worker_module, "renew_lease", tracked_renew)
+
+            async def scan(job, scope, update, cancel) -> int:
+                await asyncio.wait_for(renewed.wait(), timeout=5.0)
+                return 10
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                await worker.run_once()
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                assert "lease_renewed" in await _events(owner, job.id)
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_quarantine_blocks_then_release_allows_claim() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                await drain_expired_jobs(owner)
+                expired = await create_expired_job(owner, status="running", host=host)
+                blocked = await create_queued_job(owner, host=host)
+                await owner.commit()
+
+            async with pg_session() as owner:
+                assert await reap_expired_job(owner) == expired.id
+
+            async with pg_session() as owner:
+                assert (
+                    await claim_next_job(owner, worker_id=WORKER, target_host=host)
+                    is None
+                )
+
+            async with role_session("app_worker") as worker:
+                await release_host(
+                    worker,
+                    target_host=host,
+                    release_reason="stop confirmed",
+                    operator_id="ops-1",
+                )
+                await worker.commit()
+
+            async with pg_session() as owner:
+                claimed = await claim_next_job(
+                    owner, worker_id=WORKER, target_host=host, commit=False
+                )
+                assert claimed is not None
+                assert claimed.id == blocked.id
+                assert expired.id != blocked.id
+                await owner.rollback()
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)

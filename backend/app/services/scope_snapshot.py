@@ -2,6 +2,9 @@
 
 内部データも不変（tuple）にする。`frozen=True` だけでは list の破壊的変更を防げないため。
 `to_json_dict()` は JSONB 用に list/dict へ変換した新しい値を返す。
+
+`allow_localhost` / `allow_private` の既定は True（旧実装と同じ「allowed_cidrs に
+あれば許可」を維持する）。False にすると loopback / private 規則が有効になる。
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from typing import Annotated, Any, Final
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from app.services.errors import ScopeViolationError
+from app.services.ip_policy import IpReason, judge_ip
 from app.services.target_normalizer import normalize_host, normalize_path, path_matches
 
 _ALLOWED_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD"})
@@ -62,6 +66,8 @@ class ScopeSnapshot(BaseModel):
     max_redirects: NonNegativeInt
     allowed_methods: Annotated[tuple[str, ...], Field(min_length=1)]
     limits: ScopeLimits
+    allow_localhost: StrictBool = True
+    allow_private: StrictBool = True
 
     @field_validator("allowed_hosts", "excluded_hosts")
     @classmethod
@@ -127,14 +133,23 @@ class ScopeSnapshot(BaseModel):
 
         if host not in self.allowed_hosts:
             try:
-                address = ipaddress.ip_address(host)
+                ipaddress.ip_address(host)
             except ValueError:
                 raise ScopeViolationError(f"host not allowed: {host}") from None
 
-            if any(address in ipaddress.ip_network(c) for c in self.excluded_cidrs):
-                raise ScopeViolationError(f"address excluded: {host}")
-            if not any(address in ipaddress.ip_network(c) for c in self.allowed_cidrs):
-                raise ScopeViolationError(f"address not allowed: {host}")
+            decision = judge_ip(
+                host,
+                excluded_cidrs=self.excluded_cidrs,
+                allowed_cidrs=self.allowed_cidrs,
+                allow_localhost=self.allow_localhost,
+                allow_private=self.allow_private,
+            )
+            if not decision.allowed:
+                if decision.reason is IpReason.EXCLUDED_CIDR:
+                    raise ScopeViolationError(f"address excluded: {host}")
+                raise ScopeViolationError(
+                    f"address not allowed: {host} ({decision.reason})"
+                )
 
         if port not in self.allowed_ports:
             raise ScopeViolationError(f"port not allowed: {port}")

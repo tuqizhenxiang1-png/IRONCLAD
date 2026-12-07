@@ -64,3 +64,15 @@ class InvalidWorkerIdError(ScanJobServiceError):
 
 class InvalidLeaseTtlError(ScanJobServiceError):
     """リース TTL の型または範囲が不正。"""
+
+
+class HostNotQuarantinedError(ScanJobServiceError):
+    """対象ホストが隔離されていない。"""
+
+
+class InvalidReleaseInputError(ScanJobServiceError):
+    """解除の入力（理由・operator_id）が不正。"""
+
+
+class TargetResolutionError(ScanJobServiceError):
+    """ホスト名の名前解決に失敗した。"""

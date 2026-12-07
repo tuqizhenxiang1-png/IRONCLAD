@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.errors import HostLockTimeoutError
+from app.services.target_normalizer import normalize_host
 
 LOCK_NAMESPACE: Final[str] = "ironclad:host:"
 DEFAULT_LOCK_TIMEOUT: Final[str] = "5s"
@@ -26,8 +27,11 @@ _LOCK_SQL: Final[str] = (
 
 
 def lock_key(target_host: str) -> str:
-    """アドバイザリロックのキー文字列。正規化済みホストを渡すこと。"""
-    return f"{LOCK_NAMESPACE}{target_host}"
+    """アドバイザリロックのキー文字列。
+
+    キー生成側でも正規化する。正規化済みの値でも結果は変わらない（冪等）。
+    """
+    return f"{LOCK_NAMESPACE}{normalize_host(target_host)}"
 
 
 async def acquire_host_lock(

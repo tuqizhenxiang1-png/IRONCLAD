@@ -1,0 +1,253 @@
+"""実 HTTP スキャン（段階1: 骨格）。
+
+接続先は検証済み IP に固定し、`Host` ヘッダと TLS の `sni_hostname` は元ホストを使う。
+上限・エラー写像の作り込みは段階2、worker への接続は段階3。
+
+`ScanOutcome` は本サービス単体の戻り値であり、worker の `Scanner`（`int` を返す）とは
+型が異なる。段階3 で `outcome.progress` を取り出す変換が要る。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Final
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from app.models.scan_job import ScanJob
+from app.services.errors import ScanJobServiceError, ScopeViolationError
+from app.services.ip_gate import resolve_addresses, verify_resolved_ips
+from app.services.scope_snapshot import ScopeSnapshot
+from app.services.target_normalizer import normalize_target
+
+USER_AGENT: Final[str] = "IRONCLAD/0.1"
+REDIRECT_CODES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+
+Updater = Callable[[int, str], Awaitable[None]]
+
+
+class ScanFailure(ScanJobServiceError):
+    """スキャンの失敗。`code` は `ScanErrorCode` の値。"""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class ScanOutcome:
+    """取得結果。
+
+    戻り値は 3 通りある。
+
+    1. 開始前キャンセル: `status_code is None`、`hops == 0`、`bytes_read == 0`、
+       `progress == 0`。`update` は一度も呼ばず、DB の進捗も動かしていない。
+       **1 度も送信しておらず、成功を意味しない。**
+    2. 送信前キャンセル（DNS 解決後など）: `status_code is None`、`hops == 0`、
+       `progress` は**最後に永続化した値**。`connect` の更新も呼んでいない。
+    3. 送信後キャンセル: `status_code` はその時点で受け取った値、`hops >= 1`、
+       `bytes_read` はキャンセルまでに受信した累積、`progress` は
+       **最後に永続化した値**で 99 未満。`analyze` / `report` は実行していない。
+    4. 通常完了: `progress == 99`。
+
+    `bytes_read` は全ホップの累積で、リダイレクトごとに戻さない。
+    """
+
+    status_code: int | None
+    hops: int
+    bytes_read: int
+    elapsed_ms: int
+    final_url: str
+    progress: int
+
+
+def _authority(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def _host_header(host: str, port: int, scheme: str) -> str:
+    default = 443 if scheme == "https" else 80
+    return _authority(host) if port == default else f"{_authority(host)}:{port}"
+
+
+def _pinned_url(address: str, port: int, scheme: str, path: str, query: str) -> str:
+    url = f"{scheme}://{_authority(address)}:{port}{path}"
+    return f"{url}?{query}" if query else url
+
+
+def _select_method(scope: ScopeSnapshot) -> str:
+    if "GET" in scope.allowed_methods:
+        return "GET"
+    if "HEAD" in scope.allowed_methods:
+        return "HEAD"
+    raise ScanFailure("SCANNER_ERROR", "no allowed method")
+
+
+def _outcome(
+    *,
+    status_code: int | None,
+    hops: int,
+    bytes_read: int,
+    started: float,
+    final_url: str,
+    progress: int,
+) -> ScanOutcome:
+    return ScanOutcome(
+        status_code=status_code,
+        hops=hops,
+        bytes_read=bytes_read,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        final_url=final_url,
+        progress=progress,
+    )
+
+
+async def scan(
+    job: ScanJob,
+    scope: ScopeSnapshot,
+    update: Updater,
+    cancel: asyncio.Event,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> ScanOutcome:
+    """1 対象を取得する。キャンセル時は送信を止め、その時点の結果を返す。"""
+    target = normalize_target(job.target_url)
+    method = _select_method(scope)
+    started = time.monotonic()
+
+    url = target.normalized_url
+    hops = 0
+    followed = 0
+    progress = 20
+    persisted = 0
+    status: int | None = None
+    size = 0
+    cancelled = False
+
+    if cancel.is_set():
+        return _outcome(
+            status_code=None,
+            hops=0,
+            bytes_read=0,
+            started=started,
+            final_url=url,
+            progress=persisted,
+        )
+
+    await update(10, "resolve")
+    persisted = 10
+
+    limit_seconds = scope.limits.request_timeout_ms / 1000
+    timeout = httpx.Timeout(limit_seconds, connect=limit_seconds, read=limit_seconds)
+    async with httpx.AsyncClient(
+        follow_redirects=False,
+        trust_env=False,
+        timeout=timeout,
+        transport=transport,
+    ) as client:
+        while True:
+            if cancel.is_set():
+                cancelled = True
+                break
+
+            if hops >= scope.limits.max_requests:
+                raise ScanFailure("SCANNER_ERROR", "max_requests exceeded")
+
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            scheme = parts.scheme
+            port = parts.port or (443 if scheme == "https" else 80)
+            path = parts.path or "/"
+
+            try:
+                scope.ensure_allowed(host, port, path)
+                addresses = await resolve_addresses(host, port)
+                verify_resolved_ips(scope, addresses)
+            except (ScopeViolationError, OSError) as exc:
+                raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
+
+            pinned = _pinned_url(addresses[0], port, scheme, path, parts.query)
+
+            # DNS 解決中にキャンセルされた場合も update を呼ばない
+            if cancel.is_set():
+                cancelled = True
+                break
+
+            hops += 1
+            await update(progress, "connect")
+            persisted = progress
+            received = 0
+            try:
+                async with client.stream(
+                    method,
+                    pinned,
+                    headers={
+                        "Host": _host_header(host, port, scheme),
+                        "User-Agent": USER_AGENT,
+                    },
+                    extensions={"sni_hostname": host},
+                ) as response:
+                    status = response.status_code
+                    location = response.headers.get("location")
+                    if method != "HEAD":
+                        async for chunk in response.aiter_bytes():
+                            size += len(chunk)
+                            received += len(chunk)
+                            if received > scope.limits.max_response_bytes:
+                                raise ScanFailure(
+                                    "SCANNER_ERROR", "max_response_bytes exceeded"
+                                )
+                            if cancel.is_set():
+                                cancelled = True
+                                break
+            except httpx.TimeoutException as exc:
+                raise ScanFailure("TIMEOUT", str(exc)) from exc
+            except httpx.HTTPError as exc:
+                raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
+
+            # キャンセル後は update_progress を呼ばない（status は cancelling）
+            if cancelled or cancel.is_set():
+                cancelled = True
+                break
+
+            progress = min(90, progress + 20)
+            await update(progress, "fetch")
+            persisted = progress
+
+            if (
+                status in REDIRECT_CODES
+                and location
+                and scope.allow_redirects
+                and scope.max_redirects > 0
+            ):
+                if followed >= scope.max_redirects:
+                    raise ScanFailure("SCANNER_ERROR", "too many redirects")
+                followed += 1
+                url = urljoin(url, location)
+                continue
+            break
+
+    if cancelled:
+        return _outcome(
+            status_code=status,
+            hops=hops,
+            bytes_read=size,
+            started=started,
+            final_url=url,
+            progress=persisted,
+        )
+
+    await update(95, "analyze")
+    await update(99, "report")
+    return _outcome(
+        status_code=status,
+        hops=hops,
+        bytes_read=size,
+        started=started,
+        final_url=url,
+        progress=99,
+    )

@@ -7,6 +7,9 @@ DNS 解決と HTTP 接続は行わない。許可判定もしない。
 予約文字（%2F %3F %23 %5C 等）は保持し、16 進を大文字化する。
 重複スラッシュは統合せず拒否し、末尾スラッシュは保持する。
 A-label は IDNA2003 codec で往復一致することを検証する。
+
+ホストはポートを除去してホスト単位に正規化する。IPv6 のゾーン ID は
+保持し、URI 内表記の `%25` は先頭 1 段のみデコードする。
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ _PATH_KEEP: Final[frozenset[str]] = frozenset("!$&'()*+,;=:@/")
 _HEX: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 _LABEL: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+_ZONE_CHARS: Final[re.Pattern[str]] = re.compile(r"^[0-9a-z_.-]+$")
 
 _MAX_LABEL = 63
 _MAX_HOST = 253
@@ -106,7 +110,7 @@ def normalize_path(path: str) -> str:
 
     if not path.startswith("/"):
         raise ValueError(f"path must start with '/': {path}")
-    
+
     canonical = _canonicalize(path)
     if "//" in canonical:
         raise ValueError("duplicate slash in path")
@@ -158,42 +162,98 @@ def _validate_label(label: str, original: str) -> None:
         raise ValueError(f"A-label does not round-trip: {label} -> {reencoded}")
 
 
+def _parse_port(value: str) -> None:
+    """ポート表記を検証する。空・非数字・範囲外を拒否する。"""
+    if value == "":
+        raise ValueError("empty port")
+    if not value.isdigit():
+        raise ValueError(f"invalid port: {value}")
+    if not 1 <= int(value) <= 65535:
+        raise ValueError(f"port out of range: {value}")
+
+
+def _split_host_port(value: str) -> tuple[str, str | None]:
+    """`host` / `host:port` / `[v6]` / `[v6]:port` を分解する。
+
+    `normalize_target` は `_split_netloc` で先に分割するため URL 経路では
+    ポートが渡らず、二重検証にならない。ブラケット無しで `:` が 2 個以上なら
+    IPv6 アドレスとみなす（`2001:db8::1:8443` はアドレス）。
+    """
+    if value.startswith("["):
+        close = value.find("]")
+        if close == -1:
+            raise ValueError(f"unbalanced IPv6 brackets: {value}")
+        host = value[1:close]
+        rest = value[close + 1 :]
+        if rest == "":
+            return host, None
+        if not rest.startswith(":"):
+            raise ValueError(f"unexpected characters after bracket: {value}")
+        _parse_port(rest[1:])
+        return host, rest[1:]
+
+    if value.count(":") == 1:
+        host, _, port = value.partition(":")
+        _parse_port(port)
+        return host, port
+
+    return value, None
+
+
+def _split_zone(value: str) -> tuple[str, str | None]:
+    """IPv6 のゾーン ID を分離する。
+
+    RFC 3986 に従い URI 内の `%` は `%25` と書く。**先頭 1 段のみ**デコードする。
+    ゾーン名が `25` で始まるときは `%2525...` と書く（`2525` 始まりは 3 段必要）。
+    """
+    if "%" not in value:
+        return value, None
+    address, _, zone = value.partition("%")
+    if zone.startswith("25") and len(zone) > 2:
+        zone = zone[2:]
+    if zone == "":
+        raise ValueError(f"empty zone id: {value}")
+    zone = zone.lower()
+    if not _ZONE_CHARS.match(zone):
+        raise ValueError(f"invalid zone id: {value}")
+    return address, zone
+
+
 def normalize_host(host: str) -> str:
-    """ホスト名を正規化する。IPv6 はブラケットを外して圧縮する。"""
-    if "%" in host:
-        raise InvalidTargetUrlError(f"zone id is not supported: {host!r}")
-    
+    """ホスト名を正規化する。
+
+    ポートは除去する（隔離もロックもホスト単位）。ブラケットは外し、
+    IPv6 のゾーン ID は小文字で保持する。
+    """
     value = host.strip()
     if not value:
         raise ValueError("empty host")
     if _CONTROL.search(value):
         raise ValueError("control character in host")
 
-    if value.startswith("[") or value.endswith("]"):
-        if not (value.startswith("[") and value.endswith("]")):
-            raise ValueError(f"unbalanced IPv6 brackets: {host}")
-        inner = value[1:-1]
-        if "%" in inner:
-            raise ValueError("IPv6 zone id is not supported")
-        try:
-            return ipaddress.IPv6Address(inner).compressed
-        except ValueError as exc:
-            raise ValueError(f"invalid IPv6 address: {host}") from exc
+    value, _port = _split_host_port(value)
+    if not value:
+        raise ValueError("empty host")
+
+    address, zone = _split_zone(value)
 
     try:
-        return str(ipaddress.IPv4Address(value))
+        parsed6 = ipaddress.IPv6Address(address)
+    except ValueError:
+        parsed6 = None
+    if parsed6 is not None:
+        compressed = parsed6.compressed
+        return f"{compressed}%{zone}" if zone is not None else compressed
+
+    if zone is not None:
+        raise ValueError(f"zone id is only valid on IPv6: {host}")
+
+    try:
+        return str(ipaddress.IPv4Address(address))
     except ValueError:
         pass
 
-    # _split_netloc はブラケットを外すため、ここで裸の IPv6 を受ける
-    try:
-        return ipaddress.IPv6Address(value).compressed
-    except ValueError:
-        pass
-
-    lowered = value.lower().rstrip(".")
-
-
+    lowered = address.lower().rstrip(".")
     if not lowered:
         raise ValueError("empty host")
     if ":" in lowered:
@@ -288,7 +348,7 @@ def normalize_target(url: str) -> NormalizedTarget:
     except ValueError as exc:
         raise InvalidTargetUrlError(str(exc)) from exc
 
-    host_for_url = f"[{host}]" if ":" in host else host
+    host_for_url = f"[{host.replace('%', '%25')}]" if ":" in host else host
     authority = f"{host_for_url}:{port}" if port is not None else host_for_url
     normalized_url = f"{scheme}://{authority}{path}"
     if parts.query:

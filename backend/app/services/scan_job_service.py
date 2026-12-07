@@ -18,7 +18,7 @@ import re
 import uuid
 from typing import Any, Final
 
-from sqlalchemy import BigInteger, Float, cast, exists, func, select, update
+from sqlalchemy import BigInteger, Float, and_, case, cast, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import ScanHostQuarantine
@@ -50,7 +50,9 @@ from app.services.scope_snapshot import ScopeSnapshot
 from app.services.target_normalizer import normalize_host, normalize_target
 
 VALID_PROFILES: Final[frozenset[str]] = frozenset({"light", "standard", "deep"})
-TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"cancelled", "completed", "failed"})
+TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
+    {"cancelled", "completed", "partial", "failed"}
+)
 ALLOWED_ACTORS: Final[frozenset[str]] = frozenset(m.value for m in ScanJobActor)
 ALLOWED_EVENT_TYPES: Final[frozenset[str]] = frozenset(m.value for m in ScanEventType)
 ALLOWED_ERROR_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
@@ -63,6 +65,12 @@ _WHITESPACE_PATTERN: Final = re.compile(r"[\s]")
 _HOST_MARKERS: Final = ("://", "@", "/", "?", "#")
 MIN_LEASE_TTL_SECONDS: Final[int] = 1
 MAX_LEASE_TTL_SECONDS: Final[int] = 3600
+RENEWABLE_STATUSES: Final[frozenset[str]] = frozenset(
+    {"validating", "running", "cancelling"}
+)
+ALLOWED_CANCEL_REASONS: Final[frozenset[str]] = frozenset(
+    {"user_requested", "timeout", "shutdown"}
+)
 DEFAULT_LEASE_TTL_SECONDS: Final[int] = 120
 
 
@@ -80,6 +88,7 @@ TRANSITIONS: Final[dict[tuple[str, str], tuple[str, frozenset[str]]]] = {
         frozenset({"stage_changed", "cancellation_requested"}),
     ),
     ("running", "completed"): ("scan_completed", frozenset({"scan_completed"})),
+    ("running", "partial"): ("scan_partial", frozenset({"scan_partial"})),
     ("running", "failed"): ("scan_failed", frozenset({"scan_failed"})),
     ("cancelling", "cancelled"): ("scan_cancelled", frozenset({"scan_cancelled"})),
     ("cancelling", "completed"): ("scan_completed", frozenset({"scan_completed"})),
@@ -93,6 +102,27 @@ LEASE_REQUIRED: Final[frozenset[tuple[str, str]]] = frozenset(
 _DURATION_MS = func.greatest(
     0, func.coalesce(func.extract("epoch", func.now() - ScanJob.started_at), 0) * 1000
 ).cast(BigInteger)
+
+# 件数既知の行での進捗。整数除算（切り捨て）。桁あふれ回避に bigint へ寄せる。
+_PROGRESS_FROM_COUNTS = (
+    (ScanJob.processed_url_count * 100).cast(BigInteger)
+    / func.nullif(ScanJob.planned_url_count, 0)
+)
+
+# 完了は未到達 0 件を直接確認する。planned=0 の旧行のみ progress=100 に後退する。
+_COMPLETION_CONDITION = or_(
+    ScanJob.planned_url_count == 0,
+    and_(
+        ScanJob.processed_url_count == ScanJob.planned_url_count,
+        ScanJob.unreached_url_count == 0,
+    ),
+)
+
+_PARTIAL_CONDITION = and_(
+    ScanJob.planned_url_count > 0,
+    ScanJob.processed_url_count == ScanJob.planned_url_count,
+    ScanJob.unreached_url_count > 0,
+)
 
 
 def _resolve_commit(session: AsyncSession, commit: bool | None) -> bool:
@@ -142,6 +172,38 @@ async def _diagnose(
     if progress is not None and progress < current_progress:
         raise ProgressRegressionError(f"{progress} < {current_progress}")
     raise InvalidTransitionError(f"{expected_status} -> ?")
+
+
+async def _diagnose_renew(
+    session: AsyncSession,
+    job_id: uuid.UUID,
+    expected_fence: int,
+    lease_owner: str,
+) -> None:
+    """延長が 0 件だった理由を切り分ける。"""
+    row = (
+        await session.execute(
+            select(
+                ScanJob.status,
+                ScanJob.fence,
+                ScanJob.lease_owner,
+                func.now() < ScanJob.lease_expires_at,
+            ).where(ScanJob.id == job_id)
+        )
+    ).first()
+
+    if row is None:
+        raise JobNotFoundError(str(job_id))
+    status, fence, owner, not_expired = row
+    if fence != expected_fence:
+        raise FenceMismatchError(f"expected {expected_fence}, current {fence}")
+    if owner != lease_owner:
+        raise LeaseOwnerMismatchError(f"owner is {owner}")
+    if status not in RENEWABLE_STATUSES:
+        raise InvalidTransitionError(f"status {status} does not hold a lease")
+    if not not_expired:
+        raise LeaseExpiredError(f"lease expired: {job_id}")
+    raise InvalidTransitionError(f"lease renew rejected: {job_id}")
 
 async def _fresh(session: AsyncSession, job_id: uuid.UUID) -> ScanJob:
     """DB の最新状態を返す。
@@ -276,9 +338,9 @@ async def transition_job(
         )
 
     if progress is not None:
-        if new_status == "completed":
+        if new_status in ("completed", "partial"):
             if progress != 100:
-                raise InvalidTransitionError("completed requires progress=100")
+                raise InvalidTransitionError(f"{new_status} requires progress=100")
         elif not 0 <= progress <= 99:
             raise ProgressRegressionError(f"progress must be 0..99: {progress}")
 
@@ -307,7 +369,12 @@ async def transition_job(
         values["lease_owner"] = None
         values["lease_expires_at"] = None
         if new_status == "completed":
-            values["progress"] = 100
+            values["progress"] = case(
+                (ScanJob.planned_url_count > 0, _PROGRESS_FROM_COUNTS),
+                else_=100,
+            )
+        elif new_status == "partial":
+            values["progress"] = _PROGRESS_FROM_COUNTS
 
     conditions = [
         ScanJob.id == job_id,
@@ -319,6 +386,10 @@ async def transition_job(
         conditions.append(ScanJob.lease_expires_at > func.now())
     if progress is not None:
         conditions.append(ScanJob.progress <= progress)
+    if new_status == "completed":
+        conditions.append(_COMPLETION_CONDITION)
+    elif new_status == "partial":
+        conditions.append(_PARTIAL_CONDITION)
 
     owns = _resolve_commit(session, commit)
     try:
@@ -360,7 +431,6 @@ async def transition_job(
         raise
 
     return await _fresh(session, job_id)
-
 async def update_progress(
     session: AsyncSession,
     *,
@@ -368,14 +438,32 @@ async def update_progress(
     expected_fence: int,
     lease_owner: str,
     progress: int,
+    planned_url_count: int | None = None,
+    processed_url_count: int | None = None,
+    unreached_url_count: int | None = None,
     stage: str | None = None,
     request_id: str | None = None,
     commit: bool | None = None,
 ) -> ScanJob:
     """実行中の進捗を更新し、progress_updated イベントを同一トランザクションで記録する。
 
-    100 は completed への遷移でのみ設定する（ここでは 0〜99）。
+    `progress` は呼び出し側が切り捨て除算で算出して渡す。件数を渡した場合は
+    導出値との一致を要求し、列も同時に更新する。100 は終端遷移でのみ設定する。
     """
+    counted = planned_url_count is not None
+    if counted:
+        if processed_url_count is None or unreached_url_count is None:
+            raise ProgressRegressionError("counts require processed and unreached")
+        if not 0 <= unreached_url_count <= processed_url_count <= planned_url_count:
+            raise ProgressRegressionError("counts are inconsistent")
+        derived = (
+            0
+            if planned_url_count == 0
+            else processed_url_count * 100 // planned_url_count
+        )
+        if progress != derived:
+            raise ProgressRegressionError(f"progress {progress} != derived {derived}")
+
     if not 0 <= progress <= 99:
         raise ProgressRegressionError(f"progress must be 0..99: {progress}")
     if stage is not None and stage not in ALLOWED_STAGES:
@@ -392,6 +480,10 @@ async def update_progress(
     }
     if stage is not None:
         values["current_stage"] = stage
+    if counted:
+        values["planned_url_count"] = planned_url_count
+        values["processed_url_count"] = processed_url_count
+        values["unreached_url_count"] = unreached_url_count
 
     conditions = [
         ScanJob.id == job_id,
@@ -442,7 +534,6 @@ async def update_progress(
         raise
 
     return await _fresh(session, job_id)
-
 def _validate_worker_id(worker_id: Any) -> str:
     if not isinstance(worker_id, str) or _WORKER_ID_PATTERN.fullmatch(worker_id) is None:
         raise InvalidWorkerIdError(f"invalid worker_id: {worker_id!r}")
@@ -474,8 +565,13 @@ def _validate_normalized_host(host: str) -> str:
         address = None
 
     if address is not None:
-        if isinstance(address, ipaddress.IPv6Address) and address.compressed != host:
-            raise InvalidTargetUrlError(f"IPv6 is not compressed: {host}")
+        if isinstance(address, ipaddress.IPv6Address):
+            # バージョン差を吸収するため、アドレス部のみ比較用に組み立てる
+            _, _, zone = host.partition("%")
+            base = address.compressed.partition("%")[0]
+            expected = f"{base}%{zone}" if zone else base
+            if expected != host:
+                raise InvalidTargetUrlError(f"IPv6 is not compressed: {host}")
         return host
 
     if ":" in host:
@@ -683,3 +779,145 @@ async def claim_next_job(
         raise
 
     return await _fresh(session, job_id)
+
+
+async def renew_lease(
+    session: AsyncSession,
+    *,
+    job_id: uuid.UUID,
+    expected_fence: int,
+    lease_owner: str,
+    lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    commit: bool | None = None,
+) -> ScanJob:
+    """リースを延長し、`lease_renewed` を同一トランザクションで記録する。
+
+    `cancelling` 中も延長できる（停止待ちの間、他 Worker に奪われないため）。
+    戻り値の `status` が `cancelling` なら停止要求が出ている。
+    """
+    worker = _validate_worker_id(lease_owner)
+    ttl = _validate_lease_ttl(lease_ttl_seconds)
+
+    event_metadata = validate_metadata("lease_renewed", {"worker": worker})
+
+    owns = _resolve_commit(session, commit)
+    try:
+        result = await session.execute(
+            update(ScanJob)
+            .where(
+                ScanJob.id == job_id,
+                ScanJob.status.in_(RENEWABLE_STATUSES),
+                ScanJob.fence == expected_fence,
+                ScanJob.lease_owner == worker,
+                ScanJob.lease_expires_at > func.now(),
+            )
+            .values(
+                lease_expires_at=func.now()
+                + func.make_interval(0, 0, 0, 0, 0, 0, cast(ttl, Float)),
+                row_version=ScanJob.row_version + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 0:
+            await _diagnose_renew(session, job_id, expected_fence, worker)
+
+        session.add(
+            ScanJobEvent(
+                job_id=job_id,
+                event_type="lease_renewed",
+                from_status=None,
+                to_status=None,
+                actor="worker",
+                fence=expected_fence,
+                request_id=None,
+                event_metadata=event_metadata,
+            )
+        )
+        await session.flush()
+        if owns:
+            await session.commit()
+    except BaseException:
+        if owns:
+            await session.rollback()
+        raise
+
+    return await _fresh(session, job_id)
+
+
+async def request_cancel(
+    session: AsyncSession,
+    *,
+    job_id: uuid.UUID,
+    reason: str = "user_requested",
+    request_id: str | None = None,
+    commit: bool | None = None,
+) -> ScanJob:
+    """利用者からの停止要求。行ロックで現在値を読んでから遷移する。
+
+    - `queued` は実行前なので直接 `cancelled`
+    - `validating` / `running` は `cancelling`（実行主体が畳む）
+    - 既に `cancelling` なら何もせず返す（冪等）
+    - 終端なら `InvalidTransitionError`
+    """
+    if reason not in ALLOWED_CANCEL_REASONS:
+        raise InvalidTransitionError(f"unknown cancel reason: {reason}")
+
+    owns = _resolve_commit(session, commit)
+    try:
+        row = (
+            await session.execute(
+                select(ScanJob.status, ScanJob.fence, ScanJob.lease_owner)
+                .where(ScanJob.id == job_id)
+                .with_for_update()
+            )
+        ).first()
+        if row is None:
+            raise JobNotFoundError(str(job_id))
+        status, fence, lease_owner = row
+
+        if status == "cancelling":
+            job = await _fresh(session, job_id)
+            if owns:
+                await session.commit()
+            return job
+
+        if status == "queued":
+            new_status = "cancelled"
+            event_type = "scan_cancelled"
+            metadata: dict[str, Any] = {
+                "error_code": "USER_CANCELLED",
+                "progress": 0,
+            }
+            owner_arg: str | None = None
+            error_code_arg: str | None = "USER_CANCELLED"
+        elif status in ("validating", "running"):
+            new_status = "cancelling"
+            event_type = "cancellation_requested"
+            metadata = {"reason": reason}
+            owner_arg = lease_owner
+            error_code_arg = None
+        else:
+            raise InvalidTransitionError(f"status {status} is terminal")
+
+        job = await transition_job(
+            session,
+            job_id=job_id,
+            expected_status=status,
+            new_status=new_status,
+            actor="user",
+            expected_fence=fence,
+            event_type=event_type,
+            lease_owner=owner_arg,
+            error_code=error_code_arg,
+            request_id=request_id,
+            metadata=metadata,
+            commit=False,
+        )
+        if owns:
+            await session.commit()
+    except BaseException:
+        if owns:
+            await session.rollback()
+        raise
+
+    return job

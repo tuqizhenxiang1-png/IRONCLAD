@@ -303,3 +303,69 @@ def test_encoded_slash_is_not_a_separator() -> None:
 
     with pytest.raises(ScopeViolationError):
         scope.ensure_allowed(HOST, 443, "/admin%2Fusers")
+
+
+# --- S3: allow_localhost / allow_private ---
+
+
+def test_defaults_preserve_legacy_behaviour() -> None:
+    scope = _scope()
+
+    assert scope.allow_localhost is True
+    assert scope.allow_private is True
+    scope.ensure_allowed("10.1.2.3", 443, "/")
+
+
+def test_allow_private_false_rejects_private() -> None:
+    scope = _scope(allow_private=False)
+
+    with pytest.raises(ScopeViolationError, match="PRIVATE"):
+        scope.ensure_allowed("10.1.2.3", 443, "/")
+
+
+def test_allow_private_true_still_requires_cidr() -> None:
+    scope = _scope(allowed_cidrs=["192.168.0.0/16"], allow_private=True)
+
+    with pytest.raises(ScopeViolationError, match="NOT_ALLOWED"):
+        scope.ensure_allowed("10.1.2.3", 443, "/")
+
+
+def test_allow_localhost_false_rejects_loopback() -> None:
+    scope = _scope(allowed_cidrs=["127.0.0.0/8"], allow_localhost=False)
+
+    with pytest.raises(ScopeViolationError, match="LOOPBACK"):
+        scope.ensure_allowed("127.0.0.1", 443, "/")
+
+
+def test_metadata_ip_rejected_even_when_in_allowed_cidrs() -> None:
+    scope = _scope(allowed_cidrs=["169.254.0.0/16"])
+
+    with pytest.raises(ScopeViolationError, match="METADATA_IP"):
+        scope.ensure_allowed("169.254.169.254", 443, "/")
+
+
+def test_mapped_metadata_rejected() -> None:
+    scope = _scope(allowed_cidrs=["169.254.0.0/16"])
+
+    with pytest.raises(ScopeViolationError, match="METADATA_IP"):
+        scope.ensure_allowed("::ffff:169.254.169.254", 443, "/")
+
+
+def test_excluded_cidr_message_is_unchanged() -> None:
+    scope = _scope(allowed_cidrs=["10.0.0.0/8"], excluded_cidrs=["10.1.0.0/16"])
+
+    with pytest.raises(ScopeViolationError, match="address excluded"):
+        scope.ensure_allowed("10.1.2.3", 443, "/")
+
+
+def test_allow_flags_are_strict_bool() -> None:
+    with pytest.raises(ValidationError):
+        _scope(allow_private=1)
+
+
+def test_allow_flags_roundtrip_in_json() -> None:
+    scope = _scope(allow_private=False, allow_localhost=False)
+
+    restored = ScopeSnapshot(**json.loads(scope.model_dump_json()))
+
+    assert restored == scope

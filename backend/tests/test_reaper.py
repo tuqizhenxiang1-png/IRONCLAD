@@ -64,7 +64,7 @@ def test_reap_running_expired_job() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                reaped = await reap_expired_job(session)
+                reaped = await reap_expired_job(session, target_host=host)
                 assert reaped == job_id
 
             async with pg_session() as check:
@@ -102,7 +102,7 @@ def test_reap_validating_expired_job() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                reaped = await reap_expired_job(session)
+                reaped = await reap_expired_job(session, target_host=host)
                 assert reaped == job_id
 
             async with pg_session() as check:
@@ -139,7 +139,7 @@ def test_reap_cancelling_expired_job() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                reaped = await reap_expired_job(session)
+                reaped = await reap_expired_job(session, target_host=host)
                 assert reaped == job_id
 
             async with pg_session() as check:
@@ -179,7 +179,7 @@ def test_reap_clears_current_stage() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) == job_id
+                assert await reap_expired_job(session, target_host=host) == job_id
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -219,7 +219,7 @@ def test_reap_skips_non_expired_running_job() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) is None
+                assert await reap_expired_job(session, target_host=host) is None
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -249,7 +249,7 @@ def test_reap_skips_queued_job() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) is None
+                assert await reap_expired_job(session, target_host=host) is None
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -272,7 +272,7 @@ def test_reap_returns_none_when_no_expired_jobs() -> None:
     async def scenario() -> None:
         async with pg_session() as session:
             await drain_expired_jobs(session)
-            assert await reap_expired_job(session) is None
+            assert await reap_expired_job(session, target_host=new_host()) is None
 
     run_pg(scenario)
 
@@ -292,7 +292,7 @@ def test_reap_records_events_in_order_with_old_fence() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) == job_id
+                assert await reap_expired_job(session, target_host=host) == job_id
 
             async with pg_session() as check:
                 events = (
@@ -351,7 +351,7 @@ def test_reap_creates_quarantine_row() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) == job_id
+                assert await reap_expired_job(session, target_host=host) == job_id
 
             async with pg_session() as check:
                 q = await check.get(ScanHostQuarantine, host)
@@ -394,7 +394,7 @@ def test_reap_existing_quarantine_skips_host_quarantined_event() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session) == expired_job_id
+                assert await reap_expired_job(session, target_host=host) == expired_job_id
 
             async with pg_session() as check:
                 rows = (
@@ -445,7 +445,7 @@ def test_reap_metadata_validation_failure_rolls_back_all(
             monkeypatch.setattr(reaper, "validate_metadata", boom)
             async with pg_session() as session:
                 with pytest.raises(InvalidEventMetadataError):
-                    await reap_expired_job(session)
+                    await reap_expired_job(session, target_host=host)
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -488,7 +488,7 @@ def test_reap_concurrent_two_sessions_only_one_succeeds() -> None:
 
             async def worker() -> uuid.UUID | None:
                 async with pg_session() as session:
-                    return await reap_expired_job(session)
+                    return await reap_expired_job(session, target_host=host)
 
             r1, r2 = await asyncio.gather(worker(), worker())
             assert sorted([r1, r2], key=lambda x: "" if x is None else str(x)) == [
@@ -560,7 +560,7 @@ def test_reap_concurrent_with_claim_blocks_claim_via_quarantine(
 
             async def run_reaper() -> uuid.UUID | None:
                 async with pg_session() as session:
-                    return await reap_expired_job(session)
+                    return await reap_expired_job(session, target_host=host)
 
             async def run_claim() -> ScanJob | None:
                 async with pg_session() as session:
@@ -614,7 +614,7 @@ def test_reap_host_lock_timeout_leaves_job_untouched(
             monkeypatch.setattr(reaper, "acquire_host_lock", boom)
             async with pg_session() as session:
                 with pytest.raises(HostLockTimeoutError):
-                    await reap_expired_job(session)
+                    await reap_expired_job(session, target_host=host)
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -666,7 +666,7 @@ def test_reap_fence_mismatch_returns_none_and_rolls_back(
             async with pg_session() as session:
                 job_id_holder.append(job_id)
                 monkeypatch.setattr(reaper, "acquire_host_lock", bump_fence)
-                assert await reap_expired_job(session) is None
+                assert await reap_expired_job(session, target_host=host) is None
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -719,7 +719,7 @@ def test_reap_lease_owner_mismatch_returns_none_and_rolls_back(
             async with pg_session() as session:
                 job_id_holder.append(job_id)
                 monkeypatch.setattr(reaper, "acquire_host_lock", swap_owner)
-                assert await reap_expired_job(session) is None
+                assert await reap_expired_job(session, target_host=host) is None
 
             async with pg_session() as check:
                 row = await check.get(ScanJob, job_id)
@@ -776,7 +776,7 @@ def test_reap_deleted_job_returns_none_and_rolls_back(
             async with pg_session() as session:
                 job_id_holder.append(job_id)
                 monkeypatch.setattr(reaper, "acquire_host_lock", delete_job)
-                assert await reap_expired_job(session) is None
+                assert await reap_expired_job(session, target_host=host) is None
 
             async with pg_session() as check:
                 assert await check.get(ScanHostQuarantine, host) is None
@@ -815,7 +815,10 @@ def test_reap_commit_false_leaves_work_uncommitted() -> None:
                 await setup.commit()
 
             async with pg_session() as session:
-                assert await reap_expired_job(session, commit=False) == job_id
+                assert (
+                    await reap_expired_job(session, target_host=host, commit=False)
+                    == job_id
+                )
                 await session.rollback()
 
             async with pg_session() as check:
@@ -862,7 +865,7 @@ def test_reap_commit_false_exception_does_not_rollback(
             async with pg_session() as session:
                 monkeypatch.setattr(reaper, "acquire_host_lock", boom)
                 with pytest.raises(HostLockTimeoutError):
-                    await reap_expired_job(session, commit=False)
+                    await reap_expired_job(session, target_host=host, commit=False)
                 assert session.in_transaction()
                 await session.rollback()
 

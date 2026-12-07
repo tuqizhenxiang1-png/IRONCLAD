@@ -124,6 +124,7 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "cancellation_requested": {"reason": _enum(ALLOWED_REASONS)},
     "scan_cancelled": {"error_code": _enum(ERROR_CODES), "progress": _PROGRESS},
     "scan_completed": {"progress": _PROGRESS},
+    "scan_partial": {"progress": _PROGRESS},
     "scan_failed": {"error_code": _enum(ERROR_CODES)},
     "lease_acquired": {"worker": _worker, "fence": _int_range(0, 2_147_483_647)},
     "lease_renewed": {"worker": _worker},

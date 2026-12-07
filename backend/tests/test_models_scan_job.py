@@ -60,6 +60,7 @@ def test_scan_jobs_columns() -> None:
     expected = {
         "id", "owner_id", "organization_id", "target_url", "target_host", "target_port",
         "scan_profile", "scanner_type", "scanner_version", "status", "progress",
+        "planned_url_count", "processed_url_count", "unreached_url_count",
         "current_stage", "request_id", "error_code", "error_message", "scope",
         "scope_version", "fence", "lease_owner", "lease_expires_at", "row_version",
         "created_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",

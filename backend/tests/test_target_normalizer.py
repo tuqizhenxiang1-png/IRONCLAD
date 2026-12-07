@@ -135,11 +135,6 @@ def test_unbracketed_ipv6_rejected() -> None:
         normalize_target("https://2001:db8::1/")
 
 
-def test_zone_id_rejected() -> None:
-    with pytest.raises(InvalidTargetUrlError):
-        normalize_target("https://[fe80::1%25eth0]/")
-
-
 @pytest.mark.parametrize(
     "url",
     ["https://example.com/a//b", "https://example.com//a", "https://example.com/a/..//b"],
@@ -218,3 +213,99 @@ def test_normalize_host_empty() -> None:
 def test_normalize_path_root() -> None:
     assert normalize_path("/") == "/"
     assert normalize_path("") == "/"
+
+
+# --- S2: ポート除去とゾーン ID ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("[2001:db8::1]:8443", "2001:db8::1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("2001:db8::1:8443", "2001:db8::1:8443"),
+        ("example.com:8443", "example.com"),
+        ("example.com", "example.com"),
+        ("A.Example.COM.", "a.example.com"),
+    ],
+)
+def test_normalize_host_accepted(raw: str, expected: str) -> None:
+    assert normalize_host(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[2001:db8::1",
+        "[2001:db8::1]x",
+        "[]",
+        "example.com:",
+        "example.com:abc",
+        "example.com:+80",
+        "example.com:0",
+        "example.com:65536",
+        "[2001:db8::1]:70000",
+        "exa_mple.com",
+        "999.1.1.1",
+        "a..b",
+        "-bad.example",
+        "bad-.example",
+        "a" * 64 + ".com",
+    ],
+)
+def test_normalize_host_rejected(raw: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_host(raw)
+
+
+def test_normalize_target_still_requires_brackets() -> None:
+    with pytest.raises(InvalidTargetUrlError, match="bracketed"):
+        normalize_target("http://2001:db8::1/")
+
+
+def test_zone_id_supported() -> None:
+    target = normalize_target("https://[fe80::1%25eth0]/")
+
+    assert target.target_host == "fe80::1%eth0"
+    assert target.normalized_url == "https://[fe80::1%25eth0]/"
+
+
+def test_zone_kept_and_lowercased() -> None:
+    assert normalize_host("fe80::1%ETH0") == "fe80::1%eth0"
+
+
+def test_zone_with_brackets_and_port() -> None:
+    assert normalize_host("[FE80::1%25ETH0]:8443") == "fe80::1%eth0"
+
+
+def test_zone_decoded_once() -> None:
+    assert normalize_host("fe80::1%25eth0") == "fe80::1%eth0"
+
+
+def test_zone_starting_with_25_double_encoded() -> None:
+    assert normalize_host("fe80::1%2525eth0") == "fe80::1%25eth0"
+
+
+def test_zone_exactly_25() -> None:
+    assert normalize_host("fe80::1%25") == "fe80::1%25"
+
+
+@pytest.mark.parametrize("raw", ["fe80::1%", "example.com%eth0"])
+def test_zone_invalid(raw: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_host(raw)
+
+
+def test_zone_url_roundtrip_is_rfc_form() -> None:
+    target = normalize_target("http://[fe80::1%25eth0]:8443/")
+
+    assert target.target_host == "fe80::1%eth0"
+    assert target.normalized_url == "http://[fe80::1%25eth0]:8443/"
+
+
+def test_zone_literal_and_encoded_converge() -> None:
+    literal = normalize_target("http://[fe80::1%eth0]/")
+    encoded = normalize_target("http://[fe80::1%25eth0]/")
+
+    assert literal.target_host == encoded.target_host == "fe80::1%eth0"

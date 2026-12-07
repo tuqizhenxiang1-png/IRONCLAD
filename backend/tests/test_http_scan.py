@@ -1,0 +1,340 @@
+"""実 HTTP スキャンの層1（MockTransport）。
+
+ここで確かめるのはリクエストの組み立てと戻り値だけであり、実 DNS・実接続・TLS の
+証明書検証は検証しない。それらは層2・層3 のネットワークテストで扱う。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Any
+
+import httpx
+import pytest
+
+from app.models.scan_job import ScanJob
+from app.services import http_scan as scan_module
+from app.services.http_scan import ScanFailure, scan
+from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+
+HOST = "a.example.com"
+MOCK_IP = "93.184.216.34"
+
+
+def _scope(**overrides: Any) -> ScopeSnapshot:
+    base: dict[str, Any] = {
+        "allowed_hosts": [HOST],
+        "allowed_cidrs": ["0.0.0.0/0"],
+        "allowed_ports": [80, 443],
+        "allowed_paths": ["/"],
+        "excluded_hosts": [],
+        "excluded_cidrs": [],
+        "excluded_paths": [],
+        "allow_redirects": True,
+        "max_redirects": 3,
+        "allowed_methods": ["GET", "HEAD"],
+        "limits": ScopeLimits(
+            max_requests=10,
+            max_depth=2,
+            request_timeout_ms=5000,
+            max_response_bytes=100000,
+        ),
+    }
+    base.update(overrides)
+    return ScopeSnapshot(**base)
+
+
+def _job(url: str = f"https://{HOST}/") -> ScanJob:
+    return ScanJob(
+        id=uuid.uuid4(),
+        target_url=url,
+        target_host=HOST,
+        target_port=None,
+        scan_profile="light",
+        scope={},
+        status="running",
+        progress=0,
+        fence=1,
+    )
+
+
+def _stub_resolver(monkeypatch: pytest.MonkeyPatch, *addresses: str) -> None:
+    async def resolve(host: str, port: int) -> list[str]:
+        return list(addresses)
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+
+def _run(
+    handler,
+    scope: ScopeSnapshot,
+    url: str = f"https://{HOST}/",
+    cancel: asyncio.Event | None = None,
+    stages: list[str] | None = None,
+) -> Any:
+    async def update(progress: int, stage: str) -> None:
+        if stages is not None:
+            stages.append(stage)
+
+    async def go() -> Any:
+        return await scan(
+            _job(url),
+            scope,
+            update,
+            cancel or asyncio.Event(),
+            transport=httpx.MockTransport(handler),
+        )
+
+    return asyncio.run(go())
+
+
+def test_mock_pins_address_and_keeps_host_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["host"] = request.url.host
+        seen["header"] = request.headers.get("host")
+        seen["sni"] = request.extensions.get("sni_hostname")
+        seen["agent"] = request.headers.get("user-agent")
+        return httpx.Response(200, content=b"ok")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run(handler, _scope())
+
+    assert seen["host"] == MOCK_IP
+    assert seen["header"] == HOST
+    assert seen["sni"] == HOST
+    assert seen["agent"] == "IRONCLAD/0.1"
+    assert outcome.status_code == 200
+    assert outcome.bytes_read == 2
+    assert outcome.hops == 1
+    assert outcome.progress == 99
+
+
+def test_mock_stream_accepts_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run(lambda request: httpx.Response(204), _scope())
+
+    assert outcome.status_code == 204
+
+
+def test_mock_follows_relative_redirect_with_same_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("host", ""))
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/next"})
+        return httpx.Response(200, content=b"done")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run(handler, _scope())
+
+    assert outcome.hops == 2
+    assert outcome.final_url == f"https://{HOST}/next"
+    assert seen == [HOST, HOST]
+
+
+def test_mock_accumulates_bytes_across_hops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/next"}, content=b"12345")
+        return httpx.Response(200, content=b"abcde")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run(handler, _scope())
+
+    assert outcome.hops == 2
+    assert outcome.bytes_read == 10
+
+
+def test_mock_rejects_when_no_method_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+    scope = _scope().model_copy(update={"allowed_methods": ("POST",)})
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(lambda request: httpx.Response(200), scope)
+
+    assert excinfo.value.code == "SCANNER_ERROR"
+
+
+def test_mock_cancel_before_start_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    stages: list[str] = []
+    _stub_resolver(monkeypatch, MOCK_IP)
+    cancel = asyncio.Event()
+    cancel.set()
+
+    outcome = _run(
+        lambda request: calls.append(1) or httpx.Response(200),
+        _scope(),
+        cancel=cancel,
+        stages=stages,
+    )
+
+    assert calls == []
+    assert stages == []
+    assert outcome.status_code is None
+    assert outcome.hops == 0
+    assert outcome.bytes_read == 0
+    assert outcome.progress == 0
+
+
+def test_mock_cancel_during_receive_skips_final_stages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = asyncio.Event()
+    stages: list[str] = []
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cancel.set()
+        return httpx.Response(200, content=b"abcdef")
+
+    outcome = _run(handler, _scope(), cancel=cancel, stages=stages)
+
+    assert outcome.status_code == 200
+    assert outcome.hops == 1
+    assert outcome.progress < 99
+    assert outcome.progress == 20
+    assert "analyze" not in stages
+    assert "report" not in stages
+
+
+def test_mock_cancel_during_resolution_skips_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = asyncio.Event()
+    stages: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        cancel.set()
+        return [MOCK_IP]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+    outcome = _run(
+        lambda request: httpx.Response(200),
+        _scope(),
+        cancel=cancel,
+        stages=stages,
+    )
+
+    assert stages == ["resolve"]
+    assert outcome.status_code is None
+    assert outcome.hops == 0
+    assert outcome.bytes_read == 0
+    assert outcome.progress == 10
+
+
+def test_mock_stops_at_max_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(302, headers={"location": "/next"})
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, _scope(limits=ScopeLimits(
+            max_requests=1,
+            max_depth=2,
+            request_timeout_ms=5000,
+            max_response_bytes=100000,
+        )))
+
+    assert excinfo.value.code == "SCANNER_ERROR"
+    assert calls == [1]
+
+
+def test_mock_rejects_body_over_max_response_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(
+            lambda request: httpx.Response(200, content=b"0123456789"),
+            _scope(limits=ScopeLimits(
+                max_requests=10,
+                max_depth=2,
+                request_timeout_ms=5000,
+                max_response_bytes=4,
+            )),
+        )
+
+    assert excinfo.value.code == "SCANNER_ERROR"
+
+
+def test_mock_rejects_redirect_to_host_outside_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "https://b.example.com/x"})
+        return httpx.Response(200, content=b"ok")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, _scope())
+
+    assert excinfo.value.code == "TARGET_UNREACHABLE"
+
+
+def test_mock_maps_resolver_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def resolve(host: str, port: int) -> list[str]:
+        raise OSError("dns down")
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(lambda request: httpx.Response(200), _scope())
+
+    assert excinfo.value.code == "TARGET_UNREACHABLE"
+
+
+def test_mock_maps_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, _scope())
+
+    assert excinfo.value.code == "TIMEOUT"
+
+
+def test_mock_rejects_redirect_chain_over_max_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/a"})
+        if request.url.path == "/a":
+            return httpx.Response(302, headers={"location": "/b"})
+        return httpx.Response(200, content=b"ok")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, _scope(max_redirects=1))
+
+    assert excinfo.value.code == "SCANNER_ERROR"

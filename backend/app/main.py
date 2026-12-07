@@ -19,7 +19,8 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.api.routes import health
+from app.api.errors import ApiError
+from app.api.routes import health, jobs
 from app.core.config import Settings, get_settings
 from app.core.database import Database
 from app.core.logging import configure_logging
@@ -165,6 +166,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.environment,
         settings.app_version,
     )
+    if not settings.organization_configured:
+        logger.warning("organization_id_not_configured rls_will_reject_app_web")
 
     database: Database | None = getattr(app.state, "db", None)
     if database is not None:
@@ -205,7 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
-    app.state.db = Database(settings)
+    app.state.db = Database(settings, url=settings.web_db_url)
 
     if settings.cors_origins:
         app.add_middleware(
@@ -252,7 +255,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body["error"] = {**body["error"], "details": details}  # type: ignore[dict-item]
         return JSONResponse(status_code=_STATUS_UNPROCESSABLE_ENTITY, content=body)
 
+    @app.exception_handler(ApiError)
+    async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_body(
+                exc.code, _public_message(exc.status_code), get_request_id()
+            ),
+        )
+
     app.include_router(health.router)
+    app.include_router(jobs.router)
     return app
 
 

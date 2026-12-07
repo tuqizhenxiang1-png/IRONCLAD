@@ -194,3 +194,20 @@ async def drain_expired_jobs(session: AsyncSession) -> int:
     while await reap_expired_job(session) is not None:
         count += 1
     return count
+
+
+_ALLOWED_ROLES = frozenset({"app_web", "app_worker", "app_readonly"})
+
+
+@asynccontextmanager
+async def role_session(role: str) -> AsyncIterator[AsyncSession]:
+    """ロールを切り替えたセッション。RLS の実効性検証に使う。"""
+    if role not in _ALLOWED_ROLES:
+        raise ValueError(f"unknown role: {role}")
+    engine = create_migration_engine(get_settings())
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await session.execute(text(f"SET LOCAL ROLE {role}"))
+            yield session
+    finally:
+        await engine.dispose()

@@ -130,3 +130,20 @@ def test_lock_timeout_setting_is_transaction_local() -> None:
             await session.rollback()
 
     run_pg(scenario)
+
+
+def test_lock_key_normalizes_port_and_brackets() -> None:
+    assert lock_key("[2001:DB8::1]:8443") == lock_key("2001:db8::1")
+
+
+def test_lock_key_normalizes_zone_case() -> None:
+    assert lock_key("fe80::1%ETH0") == lock_key("fe80::1%eth0")
+
+
+def test_lock_key_is_idempotent() -> None:
+    once = lock_key("[fe80::1%25ETH0]:8443")
+    assert lock_key(once.removeprefix(LOCK_NAMESPACE)) == once
+
+
+def test_lock_key_same_for_different_ports() -> None:
+    assert lock_key("a.example.com:443") == lock_key("a.example.com:8443")
