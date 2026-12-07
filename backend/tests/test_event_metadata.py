@@ -121,3 +121,35 @@ def test_accepts_worker_id() -> None:
 
 def test_none_returns_empty() -> None:
     assert validate_metadata("scan_started", None) == {}
+
+
+def test_scan_completed_accepts_reach_metadata() -> None:
+    data = validate_metadata(
+        "scan_completed",
+        {"progress": 100, "status_code": 200, "bytes_read": 1234, "hops": 2},
+    )
+
+    assert data["status_code"] == 200
+    assert data["hops"] == 2
+
+
+def test_scan_completed_rejects_status_code_out_of_range() -> None:
+    with pytest.raises(InvalidEventMetadataError):
+        validate_metadata("scan_completed", {"status_code": 99})
+    with pytest.raises(InvalidEventMetadataError):
+        validate_metadata("scan_completed", {"status_code": 600})
+
+
+def test_scan_completed_rejects_bool_bytes_and_zero_hops() -> None:
+    with pytest.raises(InvalidEventMetadataError):
+        validate_metadata("scan_completed", {"bytes_read": True})
+    with pytest.raises(InvalidEventMetadataError):
+        validate_metadata("scan_completed", {"hops": 0})
+
+
+def test_scan_completed_allows_progress_only() -> None:
+    data = validate_metadata("scan_completed", {"progress": 100})
+
+    assert "status_code" not in data
+    assert "hops" not in data
+    assert "bytes_read" not in data

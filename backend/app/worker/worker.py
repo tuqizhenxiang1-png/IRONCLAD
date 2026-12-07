@@ -27,7 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
-from app.models.scan_job import ScanJob
+from app.models.scan_job import ScanErrorCode, ScanJob
+from app.services import http_scan
 from app.services.errors import (
     FenceMismatchError,
     InvalidTransitionError,
@@ -54,13 +55,14 @@ HEARTBEAT_SECONDS: Final[float] = 40.0
 IDLE_SLEEP_SECONDS: Final[float] = 1.0
 IDLE_SLEEP_MAX_SECONDS: Final[float] = 10.0
 REAP_INTERVAL_SECONDS: Final[float] = 15.0
-STUB_STAGE_SECONDS: Final[float] = 0.05
-STAGES: Final[tuple[str, ...]] = ("resolve", "connect", "fetch", "analyze", "report")
-_STAGE_STEP: Final[int] = 100 // (len(STAGES) + 1)
 
 Updater = Callable[[int, str], Awaitable[None]]
-Scanner = Callable[[ScanJob, ScopeSnapshot, Updater, asyncio.Event], Awaitable[int]]
+Scanner = Callable[
+    [ScanJob, ScopeSnapshot, Updater, asyncio.Event], Awaitable[http_scan.ScanOutcome]
+]
 Resolver = Callable[[str, int], Awaitable[list[str]]]
+
+_FAIL_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
 
 _LOST_LEASE = (
     LeaseExpiredError,
@@ -71,24 +73,20 @@ _LOST_LEASE = (
 )
 
 
-async def _stub_scan(
-    job: ScanJob, scope: ScopeSnapshot, update: Updater, cancel: asyncio.Event
-) -> int:
-    """段階を進めるだけの疑似スキャン。最後の進捗を返す。"""
-    progress = 0
-    for stage in STAGES:
-        if cancel.is_set():
-            return progress
-        await asyncio.sleep(STUB_STAGE_SECONDS)
-        progress = min(99, progress + _STAGE_STEP)
-        await update(progress, stage)
-    return progress
-
-
 def _effective_port(job: ScanJob) -> int:
     if job.target_port is not None:
         return job.target_port
     return 443 if job.target_url.startswith("https://") else 80
+
+
+def _completed_metadata(outcome: http_scan.ScanOutcome) -> dict[str, object]:
+    """`scan_completed` の metadata。送信 0 回なら status_code を省く。"""
+    metadata: dict[str, object] = {"progress": 100}
+    if outcome.status_code is not None:
+        metadata["status_code"] = outcome.status_code
+        metadata["bytes_read"] = outcome.bytes_read
+        metadata["hops"] = outcome.hops
+    return metadata
 
 
 class Worker:
@@ -99,7 +97,7 @@ class Worker:
         engine: AsyncEngine,
         *,
         worker_id: str,
-        scanner: Scanner = _stub_scan,
+        scanner: Scanner = http_scan.scan,
         resolver: Resolver = resolve_addresses,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
     ) -> None:
@@ -218,7 +216,7 @@ class Worker:
             self._heartbeat(job_id, fence, cancel, lease_lost)
         )
         try:
-            progress = await self._scanner(
+            outcome = await self._scanner(
                 job, scope, self._updater(job_id, fence), cancel
             )
         finally:
@@ -231,6 +229,9 @@ class Worker:
             logger.info("lease_lost_skip_finalize job=%s", job_id)
             return
 
+        if outcome.status_code is None and outcome.hops == 0:
+            logger.warning("scan_sent_nothing job=%s", job_id)
+
         if cancel.is_set():
             await self._transition(
                 job_id,
@@ -239,7 +240,10 @@ class Worker:
                 fence,
                 event_type="scan_cancelled",
                 error_code="USER_CANCELLED",
-                metadata={"error_code": "USER_CANCELLED", "progress": progress},
+                metadata={
+                    "error_code": "USER_CANCELLED",
+                    "progress": outcome.progress,
+                },
             )
             return
 
@@ -250,10 +254,12 @@ class Worker:
             fence,
             event_type="scan_completed",
             progress=100,
-            metadata={"progress": 100},
+            metadata=_completed_metadata(outcome),
         )
 
-    async def _fail_safely(self, job_id: uuid.UUID, fence: int) -> None:
+    async def _fail_safely(
+        self, job_id: uuid.UUID, fence: int, code: str = "SCANNER_ERROR"
+    ) -> None:
         async with AsyncSession(self._engine) as session:
             row = (
                 await session.execute(
@@ -272,9 +278,11 @@ class Worker:
                     expected_fence=fence,
                     event_type="scan_failed",
                     lease_owner=self._worker_id,
-                    error_code="SCANNER_ERROR",
-                    metadata={"error_code": "SCANNER_ERROR"},
+                    error_code=code,
+                    metadata={"error_code": code},
+                    commit=False,
                 )
+                await session.commit()
             except ScanJobServiceError:
                 await session.rollback()
 
@@ -287,6 +295,11 @@ class Worker:
 
         try:
             await self._process(job)
+        except http_scan.ScanFailure as exc:
+            code = exc.code if exc.code in _FAIL_CODES else "SCANNER_ERROR"
+            logger.warning("scan_failed job=%s code=%s", job.id, code)
+            await self._fail_safely(job.id, job.fence, code)
+            return True
         except Exception:
             logger.exception("job_failed job=%s", job.id)
             await self._fail_safely(job.id, job.fence)

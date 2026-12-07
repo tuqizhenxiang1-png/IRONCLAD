@@ -338,3 +338,84 @@ def test_mock_rejects_redirect_chain_over_max_redirects(
         _run(handler, _scope(max_redirects=1))
 
     assert excinfo.value.code == "SCANNER_ERROR"
+
+
+def _example_job() -> "object":
+    from app.models.scan_job import ScanJob
+
+    return ScanJob(
+        target_url="https://example.com/",
+        target_host="example.com",
+        target_port=None,
+    )
+
+
+def _example_scope() -> "object":
+    from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+
+    return ScopeSnapshot(
+        allowed_hosts=["example.com"],
+        allowed_cidrs=["0.0.0.0/0", "::/0"],
+        allowed_ports=[443],
+        allowed_paths=["/"],
+        excluded_hosts=[],
+        excluded_cidrs=[],
+        excluded_paths=[],
+        allow_redirects=False,
+        max_redirects=0,
+        allowed_methods=["GET"],
+        limits=ScopeLimits(
+            max_requests=5,
+            max_depth=1,
+            request_timeout_ms=10_000,
+            max_response_bytes=1_000_000,
+        ),
+    )
+
+
+@pytest.mark.network
+def test_layer2_certificate_fails_without_sni_hostname() -> None:
+    """IP 直結 + Host のみでは証明書検証が通らないこと（陰性対照）。"""
+    import asyncio
+
+    import httpx
+
+    from app.services.ip_gate import resolve_addresses
+    from app.services.target_normalizer import normalize_target
+
+    target = normalize_target("https://example.com/")
+
+    async def scenario() -> None:
+        addresses = await resolve_addresses(target.target_host, target.effective_port)
+        literal = f"[{addresses[0]}]" if ":" in addresses[0] else addresses[0]
+        with pytest.raises(httpx.ConnectError):
+            async with httpx.AsyncClient(
+                follow_redirects=False, trust_env=False, timeout=httpx.Timeout(10.0)
+            ) as client:
+                await client.get(
+                    f"https://{literal}/", headers={"Host": target.target_host}
+                )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.network
+def test_layer3_real_scan_succeeds() -> None:
+    """`sni_hostname` 付きの実接続が成功すること（陽性対照）。"""
+    import asyncio
+
+    from app.services.http_scan import scan
+
+    async def noop(progress: int, stage: str) -> None:
+        return None
+
+    async def scenario() -> None:
+        outcome = await scan(
+            _example_job(), _example_scope(), noop, asyncio.Event()
+        )
+        assert outcome.status_code == 200
+        assert outcome.hops == 1
+        assert outcome.bytes_read > 0
+        assert outcome.progress == 99
+
+    asyncio.run(scenario())

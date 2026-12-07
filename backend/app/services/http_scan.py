@@ -1,10 +1,13 @@
 """実 HTTP スキャン（段階1: 骨格）。
 
 接続先は検証済み IP に固定し、`Host` ヘッダと TLS の `sni_hostname` は元ホストを使う。
-上限・エラー写像の作り込みは段階2、worker への接続は段階3。
+上限とエラー写像は実装済み。
 
-`ScanOutcome` は本サービス単体の戻り値であり、worker の `Scanner`（`int` を返す）とは
-型が異なる。段階3 で `outcome.progress` を取り出す変換が要る。
+`ScanOutcome` は `Worker.scanner` の契約（`Awaitable[ScanOutcome]`）そのもので、
+`progress` は呼び出し側が `outcome.progress` として取り出す。
+
+失敗は `ScanFailure` を送出し、`code` には `ScanErrorCode` の値だけを入れる
+（列挙外は `Worker` 側で `SCANNER_ERROR` に落とす）。
 """
 
 from __future__ import annotations

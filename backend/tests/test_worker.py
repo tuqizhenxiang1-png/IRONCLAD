@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.models.scan_job import ScanJob, ScanJobEvent
+from app.services.http_scan import ScanFailure, ScanOutcome
 from app.services.quarantine import release_host
 from app.services.reaper import reap_expired_job
 from app.services.scan_job_service import claim_next_job
@@ -38,14 +39,32 @@ def _engine():
     return create_migration_engine(get_settings())
 
 
-async def _fast_scan(job, scope, update, cancel) -> int:
+def _outcome(
+    job: ScanJob,
+    *,
+    progress: int,
+    status_code: int | None = 200,
+    hops: int = 1,
+    bytes_read: int = 1234,
+) -> ScanOutcome:
+    return ScanOutcome(
+        status_code=status_code,
+        hops=hops,
+        bytes_read=bytes_read,
+        elapsed_ms=5,
+        final_url=job.target_url,
+        progress=progress,
+    )
+
+
+async def _fast_scan(job, scope, update, cancel) -> ScanOutcome:
     await update(50, "fetch")
-    return 50
+    return _outcome(job, progress=50)
 
 
-async def _slow_scan(job, scope, update, cancel) -> int:
+async def _slow_scan(job, scope, update, cancel) -> ScanOutcome:
     await asyncio.sleep(0.12)
-    return 10
+    return _outcome(job, progress=10)
 
 
 async def _public(host: str, port: int) -> list[str]:
@@ -152,7 +171,7 @@ def test_worker_stops_on_cancel_request() -> None:
 
             engine = _engine()
 
-            async def scan(job, scope, update, cancel) -> int:
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
                 async with AsyncSession(engine) as session:
                     await session.execute(
                         text("UPDATE scan_jobs SET status = 'cancelling' WHERE id = :i"),
@@ -160,7 +179,7 @@ def test_worker_stops_on_cancel_request() -> None:
                     )
                     await session.commit()
                 await asyncio.wait_for(cancel.wait(), timeout=5.0)
-                return 40
+                return _outcome(job, progress=40)
 
             try:
                 worker = Worker(
@@ -209,9 +228,9 @@ def test_worker_renews_lease_during_scan(
 
             monkeypatch.setattr(worker_module, "renew_lease", tracked_renew)
 
-            async def scan(job, scope, update, cancel) -> int:
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
                 await asyncio.wait_for(renewed.wait(), timeout=5.0)
-                return 10
+                return _outcome(job, progress=10)
 
             engine = _engine()
             try:
@@ -276,6 +295,150 @@ def test_quarantine_blocks_then_release_allows_claim() -> None:
                 assert claimed.id == blocked.id
                 assert expired.id != blocked.id
                 await owner.rollback()
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_records_reach_metadata() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                return _outcome(
+                    job, progress=99, status_code=204, hops=2, bytes_read=4321
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                assert row.progress == 100
+                event = (
+                    await owner.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "scan_completed",
+                        )
+                    )
+                ).scalar_one()
+                assert event.event_metadata["status_code"] == 204
+                assert event.event_metadata["bytes_read"] == 4321
+                assert event.event_metadata["hops"] == 2
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_omits_status_code_when_nothing_sent() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
+                return _outcome(
+                    job, progress=0, status_code=None, hops=0, bytes_read=0
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                event = (
+                    await owner.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "scan_completed",
+                        )
+                    )
+                ).scalar_one()
+                assert "status_code" not in event.event_metadata
+                assert "bytes_read" not in event.event_metadata
+                assert "hops" not in event.event_metadata
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_uses_scan_failure_code() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
+                raise ScanFailure("TARGET_UNREACHABLE")
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "failed"
+                assert row.error_code == "TARGET_UNREACHABLE"
+                assert "scan_failed" in await _events(owner, job.id)
         finally:
             async with pg_session() as owner:
                 await purge_host(owner, host)

@@ -108,6 +108,9 @@ def _int_range(low: int, high: int) -> Checker:
 
 
 _PROGRESS = _int_range(0, 100)
+_STATUS_CODE = _int_range(100, 599)
+_BYTES = _int_range(0, 1_000_000_000)
+_HOPS = _int_range(1, 100)
 
 ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "job_created": {
@@ -123,7 +126,12 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "stage_changed": {"stage": _enum(ALLOWED_STAGES)},
     "cancellation_requested": {"reason": _enum(ALLOWED_REASONS)},
     "scan_cancelled": {"error_code": _enum(ERROR_CODES), "progress": _PROGRESS},
-    "scan_completed": {"progress": _PROGRESS},
+    "scan_completed": {
+        "progress": _PROGRESS,
+        "status_code": _STATUS_CODE,
+        "bytes_read": _BYTES,
+        "hops": _HOPS,
+    },
     "scan_partial": {"progress": _PROGRESS},
     "scan_failed": {"error_code": _enum(ERROR_CODES)},
     "lease_acquired": {"worker": _worker, "fence": _int_range(0, 2_147_483_647)},
