@@ -150,7 +150,7 @@ def test_scan_jobs_error_code_values() -> None:
 
     for value in (
         "VALIDATION_FAILED", "TARGET_UNREACHABLE", "TIMEOUT", "SCANNER_ERROR",
-        "LEASE_EXPIRED", "CANCEL_UNCONFIRMED", "INTERNAL",
+        "LEASE_EXPIRED", "CANCEL_UNCONFIRMED", "INTERNAL", "STALE_QUEUED",
     ):
         assert f"'{value}'" in sql
 

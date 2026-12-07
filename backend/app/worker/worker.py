@@ -39,7 +39,7 @@ from app.services.errors import (
     ScopeViolationError,
 )
 from app.services.ip_gate import resolve_addresses, verify_resolved_ips
-from app.services.reaper import REAPER_BATCH_LIMIT, reap_expired_job
+from app.services.reaper import REAPER_BATCH_LIMIT, fail_stale_queued, reap_expired_job
 from app.services.scan_job_service import (
     claim_next_job,
     renew_lease,
@@ -354,6 +354,7 @@ async def _reap_batch(engine: AsyncEngine) -> int:
             if await reap_expired_job(session) is None:
                 break
             processed += 1
+        await fail_stale_queued(session)
     return processed
 
 

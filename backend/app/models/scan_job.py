@@ -70,6 +70,7 @@ class ScanErrorCode(StrEnum):
     CANCEL_UNCONFIRMED = "CANCEL_UNCONFIRMED"
     USER_CANCELLED = "USER_CANCELLED"
     INTERNAL = "INTERNAL"
+    STALE_QUEUED = "STALE_QUEUED"
 
 
 class ScanEventType(StrEnum):
@@ -239,7 +240,8 @@ class ScanJob(Base):
         CheckConstraint("char_length(error_message) <= 500", name="error_message_length"),
         CheckConstraint(
             "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
-            "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED','INTERNAL')",
+            "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED',"
+            "'INTERNAL','STALE_QUEUED')",
             name="scan_error_code",
         ),
         CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),

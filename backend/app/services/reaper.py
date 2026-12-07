@@ -10,21 +10,23 @@ from __future__ import annotations
 import uuid
 from typing import Final
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
+from app.services.errors import ScanJobServiceError
 from app.services.event_metadata import validate_metadata
 from app.services.host_lock import acquire_host_lock
-from app.services.scan_job_service import _DURATION_MS, _resolve_commit
+from app.services.scan_job_service import _DURATION_MS, _resolve_commit, transition_job
 from app.services.target_normalizer import normalize_host
 
 EXPIRABLE_STATUSES: Final[frozenset[str]] = frozenset(
     {"validating", "running", "cancelling"}
 )
 REAPER_BATCH_LIMIT: Final[int] = 20
+STALE_QUEUED_SECONDS: Final[int] = 600
 
 EXPIRY_REASON_BY_STATUS: Final[dict[str, str]] = {
     "validating": QuarantineReason.LEASE_EXPIRED.value,
@@ -177,3 +179,54 @@ async def reap_expired_job(
         if owns:
             await session.rollback()
         raise
+
+
+async def fail_stale_queued(
+    session: AsyncSession,
+    *,
+    older_than_seconds: int = STALE_QUEUED_SECONDS,
+    limit: int = REAPER_BATCH_LIMIT,
+) -> int:
+    """リース未取得のまま放置された queued を failed にする。
+
+    隔離中ホストは対象外（解除待ちが正常なため）。1 件ごとに独立トランザクション。
+    """
+    stale_ids = (
+        await session.execute(
+            select(ScanJob.id)
+            .where(
+                ScanJob.status == "queued",
+                ScanJob.lease_owner.is_(None),
+                ScanJob.created_at
+                < func.now() - text("make_interval(secs => :s)"),
+                ScanJob.target_host.not_in(select(ScanHostQuarantine.target_host)),
+            )
+            .order_by(ScanJob.created_at)
+            .limit(limit)
+            .execution_options(synchronize_session=False)
+            .params(s=older_than_seconds)
+        )
+    ).scalars().all()
+
+    failed = 0
+    for job_id in stale_ids:
+        try:
+            await transition_job(
+                session,
+                job_id=job_id,
+                expected_status="queued",
+                new_status="failed",
+                actor="system",
+                event_type="scan_failed",
+                expected_fence=0,
+                error_code="STALE_QUEUED",
+                planned_url_count=1,
+                processed_url_count=1,
+                unreached_url_count=1,
+                commit=False,
+            )
+            await session.commit()
+            failed += 1
+        except ScanJobServiceError:
+            await session.rollback()
+    return failed
