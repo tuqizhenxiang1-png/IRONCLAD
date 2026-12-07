@@ -118,6 +118,9 @@ class Worker:
         metadata: dict[str, object] | None = None,
         progress: int | None = None,
         error_code: str | None = None,
+        planned_url_count: int | None = None,
+        processed_url_count: int | None = None,
+        unreached_url_count: int | None = None,
     ) -> None:
         async with AsyncSession(self._engine, expire_on_commit=False) as session:
             await transition_job(
@@ -132,6 +135,9 @@ class Worker:
                 progress=progress,
                 error_code=error_code,
                 metadata=metadata,
+                planned_url_count=planned_url_count,
+                processed_url_count=processed_url_count,
+                unreached_url_count=unreached_url_count,
             )
 
     def _updater(self, job_id: uuid.UUID, fence: int) -> Updater:
@@ -197,6 +203,9 @@ class Worker:
                 event_type="validation_failed",
                 error_code="VALIDATION_FAILED",
                 metadata={"error_code": "VALIDATION_FAILED"},
+                planned_url_count=1,
+                processed_url_count=1,
+                unreached_url_count=1,
             )
             return
 
@@ -232,6 +241,9 @@ class Worker:
         if outcome.status_code is None and outcome.hops == 0:
             logger.warning("scan_sent_nothing job=%s", job_id)
 
+        # failed は到達不可確定（1/1/1）、送信前キャンセルは打ち切り未確定（1/0/0）で意図的に非対称。
+        processed = 1 if outcome.status_code is not None else 0
+
         if cancel.is_set():
             await self._transition(
                 job_id,
@@ -244,6 +256,9 @@ class Worker:
                     "error_code": "USER_CANCELLED",
                     "progress": outcome.progress,
                 },
+                planned_url_count=1,
+                processed_url_count=processed,
+                unreached_url_count=0,
             )
             return
 
@@ -255,11 +270,15 @@ class Worker:
             event_type="scan_completed",
             progress=100,
             metadata=_completed_metadata(outcome),
+            planned_url_count=1,
+            processed_url_count=processed,
+            unreached_url_count=0,
         )
 
     async def _fail_safely(
         self, job_id: uuid.UUID, fence: int, code: str = "SCANNER_ERROR"
     ) -> None:
+        """失敗させる。`unreached` は「到達を確認できなかった数」で、実際の到達数ではない。"""
         async with AsyncSession(self._engine) as session:
             row = (
                 await session.execute(
@@ -278,6 +297,9 @@ class Worker:
                     expected_fence=fence,
                     event_type="scan_failed",
                     lease_owner=self._worker_id,
+                    planned_url_count=1,
+                    processed_url_count=1,
+                    unreached_url_count=1,
                     error_code=code,
                     metadata={"error_code": code},
                     commit=False,

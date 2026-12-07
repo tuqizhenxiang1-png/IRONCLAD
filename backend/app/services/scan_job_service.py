@@ -316,6 +316,9 @@ async def transition_job(
     error_message: str | None = None,
     request_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    planned_url_count: int | None = None,
+    processed_url_count: int | None = None,
+    unreached_url_count: int | None = None,
     commit: bool | None = None,
 ) -> ScanJob:
     """状態を遷移させ、対応イベントを同一トランザクションで記録する。"""
@@ -353,6 +356,28 @@ async def transition_job(
     requires_lease = key in LEASE_REQUIRED
 
     values: dict[str, Any] = {"status": new_status, "row_version": ScanJob.row_version + 1}
+    if (
+        planned_url_count is not None
+        or processed_url_count is not None
+        or unreached_url_count is not None
+    ):
+        if new_status not in TERMINAL_STATUSES:
+            raise InvalidTransitionError(
+                "counts are only allowed on terminal transitions"
+            )
+        if (
+            planned_url_count is None
+            or processed_url_count is None
+            or unreached_url_count is None
+        ):
+            raise InvalidTransitionError("counts must be given together")
+        if not 0 <= unreached_url_count <= processed_url_count <= planned_url_count:
+            raise InvalidTransitionError(
+                "counts must satisfy 0 <= unreached <= processed <= planned"
+            )
+        values["planned_url_count"] = planned_url_count
+        values["processed_url_count"] = processed_url_count
+        values["unreached_url_count"] = unreached_url_count
     if request_id is not None:
         values["request_id"] = request_id
     if error_code is not None:

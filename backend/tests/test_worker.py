@@ -337,6 +337,9 @@ def test_worker_records_reach_metadata() -> None:
                 assert row is not None
                 assert row.status == "completed"
                 assert row.progress == 100
+                assert row.planned_url_count == 1
+                assert row.processed_url_count == 1
+                assert row.unreached_url_count == 0
                 event = (
                     await owner.execute(
                         select(ScanJobEvent).where(
@@ -439,6 +442,93 @@ def test_worker_uses_scan_failure_code() -> None:
                 assert row.status == "failed"
                 assert row.error_code == "TARGET_UNREACHABLE"
                 assert "scan_failed" in await _events(owner, job.id)
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_records_zero_processed_when_cancelled_before_send() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(job, scope, update, cancel) -> ScanOutcome:
+                async with AsyncSession(engine) as session:
+                    await session.execute(
+                        text("UPDATE scan_jobs SET status = 'cancelling' WHERE id = :i"),
+                        {"i": job.id},
+                    )
+                    await session.commit()
+                await asyncio.wait_for(cancel.wait(), timeout=5.0)
+                return _outcome(
+                    job, progress=0, status_code=None, hops=0, bytes_read=0
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                await worker.run_once()
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "cancelled"
+                assert row.planned_url_count == 1
+                assert row.processed_url_count == 0
+                assert row.unreached_url_count == 0
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_records_counts_on_validation_failure() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_rejected,
+                    heartbeat_seconds=0.02,
+                )
+                await worker.run_once()
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "failed"
+                assert row.planned_url_count == 1
+                assert row.processed_url_count == 1
+                assert row.unreached_url_count == 1
         finally:
             async with pg_session() as owner:
                 await purge_host(owner, host)

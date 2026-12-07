@@ -2001,3 +2001,138 @@ def test_cancel_terminal_job_raises() -> None:
             await purge_host(session, job.target_host)
 
     run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_completed_records_counts() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="completed",
+                actor="worker",
+                event_type="scan_completed",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+                planned_url_count=1,
+                processed_url_count=1,
+                unreached_url_count=0,
+            )
+
+            assert updated.planned_url_count == 1
+            assert updated.processed_url_count == 1
+            assert updated.unreached_url_count == 0
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_failed_records_counts() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="failed",
+                actor="worker",
+                event_type="scan_failed",
+                expected_fence=0,
+                lease_owner=WORKER,
+                error_code="SCANNER_ERROR",
+                planned_url_count=1,
+                processed_url_count=1,
+                unreached_url_count=1,
+            )
+
+            assert updated.unreached_url_count == 1
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_counts_rejected_on_non_terminal_transition() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session)
+
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="cancelling",
+                    actor="worker",
+                    event_type="stage_changed",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    planned_url_count=1,
+                    processed_url_count=1,
+                    unreached_url_count=0,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_counts_must_be_given_together() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session)
+
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="completed",
+                    actor="worker",
+                    event_type="scan_completed",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                    planned_url_count=1,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("planned", "processed", "unreached"),
+    [(1, 0, 1), (1, 2, 0), (-1, 0, 0), (1, 1, -1)],
+)
+def test_counts_must_satisfy_ordering(
+    planned: int, processed: int, unreached: int
+) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session)
+
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="completed",
+                    actor="worker",
+                    event_type="scan_completed",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                    planned_url_count=planned,
+                    processed_url_count=processed,
+                    unreached_url_count=unreached,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
