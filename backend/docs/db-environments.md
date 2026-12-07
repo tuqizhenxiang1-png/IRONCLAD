@@ -352,7 +352,7 @@ DB を触る前に必ず行う。1 つでも期待と違えば中断する。
 | 起動時のラベル突き合わせ検査 | 未実装 |
 | ローカル `postgres` の既定パスワードが `postgres` | 確認済み・変更未実施（`localhost` 限定） |
 | 本番のバックアップ手段 | 未確定 |
-| `app_worker` に `DELETE` 権限なし（purge は migration 接続で実施） | 確認済み |
+| `app_worker` の `DELETE` 権限 | 確認済み（migration `o8e2c5f9b4d7` で付与。他ロールは不可） |
 | `queued` 滞留の回収経路なし | 確認済み |
 | Render サービス | 未構築 |
 | Supabase Free の自動停止 | 一般的な挙動として認識。実測は未確認 |
