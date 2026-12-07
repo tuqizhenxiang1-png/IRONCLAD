@@ -420,3 +420,173 @@ def test_layer3_real_scan_succeeds() -> None:
         assert outcome.progress == 99
 
     asyncio.run(scenario())
+
+
+def _fallback_scope(methods: tuple[str, ...] = ("GET", "HEAD"), max_requests: int = 5):
+    from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+
+    return ScopeSnapshot(
+        allowed_hosts=["example.com"],
+        allowed_cidrs=["0.0.0.0/0", "::/0"],
+        allowed_ports=[443],
+        allowed_paths=["/"],
+        excluded_hosts=[],
+        excluded_cidrs=[],
+        excluded_paths=[],
+        allow_redirects=False,
+        max_redirects=0,
+        allowed_methods=list(methods),
+        limits=ScopeLimits(
+            max_requests=max_requests,
+            max_depth=1,
+            request_timeout_ms=10_000,
+            max_response_bytes=1_000_000,
+        ),
+    )
+
+
+def _fake_resolver(monkeypatch) -> None:
+    async def resolve(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr("app.services.http_scan.resolve_addresses", resolve)
+
+
+def _transport(seen: list[str], by_method: dict[str, httpx.Response]):
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.method)
+        return by_method[request.method]
+
+    return httpx.MockTransport(handle)
+
+
+async def _noop(progress: int, stage: str) -> None:
+    return None
+
+
+@pytest.mark.parametrize("code", [405, 501])
+def test_get_falls_back_to_head(monkeypatch, code: int) -> None:
+    import asyncio
+
+    import httpx
+
+    from app.services.http_scan import scan
+
+    _fake_resolver(monkeypatch)
+    seen: list[str] = []
+    transport = _transport(
+        seen,
+        {
+            "GET": httpx.Response(code, headers={"content-length": "0"}),
+            "HEAD": httpx.Response(200, headers={"content-length": "0"}),
+        },
+    )
+
+    async def scenario() -> None:
+        outcome = await scan(
+            _example_job(), _fallback_scope(), _noop, asyncio.Event(), transport=transport
+        )
+        assert outcome.status_code == 200
+        assert outcome.hops == 2
+
+    asyncio.run(scenario())
+    assert seen == ["GET", "HEAD"]
+
+
+def test_head_405_is_terminal(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    from app.services.http_scan import scan
+
+    _fake_resolver(monkeypatch)
+    seen: list[str] = []
+    transport = _transport(
+        seen,
+        {
+            "GET": httpx.Response(405),
+            "HEAD": httpx.Response(405),
+        },
+    )
+
+    async def scenario() -> None:
+        outcome = await scan(
+            _example_job(), _fallback_scope(), _noop, asyncio.Event(), transport=transport
+        )
+        assert outcome.status_code == 405
+        assert outcome.hops == 2
+
+    asyncio.run(scenario())
+    assert seen == ["GET", "HEAD"]
+
+
+def test_no_fallback_without_head_in_scope(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    from app.services.http_scan import scan
+
+    _fake_resolver(monkeypatch)
+    seen: list[str] = []
+    transport = _transport(seen, {"GET": httpx.Response(405)})
+
+    async def scenario() -> None:
+        outcome = await scan(
+            _example_job(), _fallback_scope(methods=("GET",)), _noop, asyncio.Event(), transport=transport
+        )
+        assert outcome.status_code == 405
+        assert outcome.hops == 1
+
+    asyncio.run(scenario())
+    assert seen == ["GET"]
+
+
+def test_no_fallback_on_other_status(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    from app.services.http_scan import scan
+
+    _fake_resolver(monkeypatch)
+    seen: list[str] = []
+    transport = _transport(seen, {"GET": httpx.Response(404)})
+
+    async def scenario() -> None:
+        outcome = await scan(
+            _example_job(), _fallback_scope(), _noop, asyncio.Event(), transport=transport
+        )
+        assert outcome.status_code == 404
+        assert outcome.hops == 1
+
+    asyncio.run(scenario())
+    assert seen == ["GET"]
+
+
+def test_fallback_consumes_request_budget(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+    import pytest as _pytest
+
+    from app.services.http_scan import ScanFailure, scan
+
+    _fake_resolver(monkeypatch)
+    seen: list[str] = []
+    transport = _transport(seen, {"GET": httpx.Response(405)})
+
+    async def scenario() -> None:
+        with _pytest.raises(ScanFailure) as exc:
+            await scan(
+                _example_job(),
+                _fallback_scope(max_requests=1),
+                _noop,
+                asyncio.Event(),
+                transport=transport,
+            )
+        assert exc.value.code == "SCANNER_ERROR"
+
+    asyncio.run(scenario())
+    assert seen == ["GET"]

@@ -8,6 +8,9 @@
 
 失敗は `ScanFailure` を送出し、`code` には `ScanErrorCode` の値だけを入れる
 （列挙外は `Worker` 側で `SCANNER_ERROR` に落とす）。
+
+`GET` が 405 / 501 を返し `scope.allowed_methods` に `HEAD` がある場合、同じ URL へ 1 度だけ
+`HEAD` で再送する。再送は 1 ホップとして数え、`max_requests` を消費する。再送後は `HEAD` を維持する。
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from app.services.target_normalizer import normalize_target
 
 USER_AGENT: Final[str] = "IRONCLAD/0.1"
 REDIRECT_CODES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+FALLBACK_CODES: Final[frozenset[int]] = frozenset({405, 501})
 
 Updater = Callable[[int, str], Awaitable[None]]
 
@@ -220,6 +224,14 @@ async def scan(
             progress = min(90, progress + 20)
             await update(progress, "fetch")
             persisted = progress
+
+            if (
+                method == "GET"
+                and status in FALLBACK_CODES
+                and "HEAD" in scope.allowed_methods
+            ):
+                method = "HEAD"
+                continue
 
             if (
                 status in REDIRECT_CODES
