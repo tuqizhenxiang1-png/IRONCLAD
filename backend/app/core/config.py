@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     # 例: postgresql://postgres.<ref>:<password>@<host>:5432/postgres
     # 空の場合は DB 未設定として扱い、ヘルスチェックは degraded を返す。
     supabase_db_url: str = ""
+
+    # --- 環境ラベル ---
+    # 接続先の取り違えを防ぐための表示用ラベル。prod は別プロジェクトを使う。
+    # integration テストは dev 以外では実行しない（tests/conftest.py）。
+    db_label: Literal["dev", "prod"] = "dev"
     # --- ロール別 DSN ---
     # 未設定なら supabase_db_url にフォールバックする（後方互換）。
     # app_web / app_worker は別ログインで接続し、RLS は session_user で区別する。

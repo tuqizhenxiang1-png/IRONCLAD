@@ -65,6 +65,9 @@ def require_database() -> None:
 def run_pg(factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
     """PostgreSQL 統合テスト用の同期ラッパー。"""
     require_database()
+    assert get_settings().db_label == "dev", (
+        "integration テストは IRONCLAD_DB_LABEL=dev の接続先でのみ実行する"
+    )
     return asyncio.run(factory())
 
 
