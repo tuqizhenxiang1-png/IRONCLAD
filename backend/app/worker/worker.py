@@ -140,17 +140,68 @@ class Worker:
                 unreached_url_count=unreached_url_count,
             )
 
-    def _updater(self, job_id: uuid.UUID, fence: int) -> Updater:
-        async def update(progress: int, stage: str) -> None:
-            async with AsyncSession(self._engine, expire_on_commit=False) as session:
-                await update_progress(
-                    session,
-                    job_id=job_id,
-                    expected_fence=fence,
-                    lease_owner=self._worker_id,
-                    progress=progress,
-                    stage=stage,
+    async def _is_cancelling(self, job_id: uuid.UUID, fence: int) -> bool:
+        """自 Worker が保持するリース上で cancelling へ遷移済みか確認する。"""
+        async with AsyncSession(self._engine) as session:
+            row = (
+                await session.execute(
+                    select(ScanJob.status, ScanJob.fence, ScanJob.lease_owner).where(
+                        ScanJob.id == job_id
+                    )
                 )
+            ).first()
+        return (
+            row is not None
+            and row[0] == "cancelling"
+            and row[1] == fence
+            and row[2] == self._worker_id
+        )
+
+    async def _finish_cancelled(
+        self,
+        job_id: uuid.UUID,
+        fence: int,
+        *,
+        progress: int,
+        processed: int,
+    ) -> None:
+        await self._transition(
+            job_id,
+            "cancelling",
+            "cancelled",
+            fence,
+            event_type="scan_cancelled",
+            error_code="USER_CANCELLED",
+            metadata={
+                "error_code": "USER_CANCELLED",
+                "progress": progress,
+            },
+            planned_url_count=1,
+            processed_url_count=processed,
+            unreached_url_count=0,
+        )
+
+    def _updater(
+        self, job_id: uuid.UUID, fence: int, cancel: asyncio.Event
+    ) -> Updater:
+        async def update(progress: int, stage: str) -> None:
+            try:
+                async with AsyncSession(
+                    self._engine, expire_on_commit=False
+                ) as session:
+                    await update_progress(
+                        session,
+                        job_id=job_id,
+                        expected_fence=fence,
+                        lease_owner=self._worker_id,
+                        progress=progress,
+                        stage=stage,
+                    )
+            except InvalidTransitionError:
+                if await self._is_cancelling(job_id, fence):
+                    cancel.set()
+                    return
+                raise
 
         return update
 
@@ -195,38 +246,49 @@ class Worker:
             verify_resolved_ips(scope, addresses)
         except (ScopeViolationError, OSError, TimeoutError) as exc:
             logger.info("validation_failed job=%s reason=%s", job_id, type(exc).__name__)
+            try:
+                await self._transition(
+                    job_id,
+                    "validating",
+                    "failed",
+                    fence,
+                    event_type="validation_failed",
+                    error_code="VALIDATION_FAILED",
+                    metadata={"error_code": "VALIDATION_FAILED"},
+                    planned_url_count=1,
+                    processed_url_count=1,
+                    unreached_url_count=1,
+                )
+            except InvalidTransitionError:
+                if not await self._is_cancelling(job_id, fence):
+                    raise
+                await self._finish_cancelled(job_id, fence, progress=0, processed=0)
+            return
+
+        try:
             await self._transition(
                 job_id,
                 "validating",
-                "failed",
+                "running",
                 fence,
-                event_type="validation_failed",
-                error_code="VALIDATION_FAILED",
-                metadata={"error_code": "VALIDATION_FAILED"},
-                planned_url_count=1,
-                processed_url_count=1,
-                unreached_url_count=1,
+                event_type="validation_passed",
+                metadata={
+                    "target_host": job.target_host,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
             )
+        except InvalidTransitionError:
+            if not await self._is_cancelling(job_id, fence):
+                raise
+            await self._finish_cancelled(job_id, fence, progress=0, processed=0)
             return
-
-        await self._transition(
-            job_id,
-            "validating",
-            "running",
-            fence,
-            event_type="validation_passed",
-            metadata={
-                "target_host": job.target_host,
-                "duration_ms": int((time.monotonic() - started) * 1000),
-            },
-        )
 
         heartbeat = asyncio.create_task(
             self._heartbeat(job_id, fence, cancel, lease_lost)
         )
         try:
             outcome = await self._scanner(
-                job, scope, self._updater(job_id, fence), cancel
+                job, scope, self._updater(job_id, fence, cancel), cancel
             )
         finally:
             heartbeat.cancel()
@@ -245,35 +307,39 @@ class Worker:
         processed = 1 if outcome.status_code is not None else 0
 
         if cancel.is_set():
+            await self._finish_cancelled(
+                job_id, fence, progress=outcome.progress, processed=processed
+            )
+            return
+
+        try:
             await self._transition(
                 job_id,
-                "cancelling",
-                "cancelled",
+                "running",
+                "completed",
                 fence,
-                event_type="scan_cancelled",
-                error_code="USER_CANCELLED",
-                metadata={
-                    "error_code": "USER_CANCELLED",
-                    "progress": outcome.progress,
-                },
+                event_type="scan_completed",
+                progress=100,
+                metadata=_completed_metadata(outcome),
                 planned_url_count=1,
                 processed_url_count=processed,
                 unreached_url_count=0,
             )
-            return
-
-        await self._transition(
-            job_id,
-            "running",
-            "completed",
-            fence,
-            event_type="scan_completed",
-            progress=100,
-            metadata=_completed_metadata(outcome),
-            planned_url_count=1,
-            processed_url_count=processed,
-            unreached_url_count=0,
-        )
+        except InvalidTransitionError:
+            if not await self._is_cancelling(job_id, fence):
+                raise
+            await self._transition(
+                job_id,
+                "cancelling",
+                "completed",
+                fence,
+                event_type="scan_completed",
+                progress=100,
+                metadata=_completed_metadata(outcome),
+                planned_url_count=1,
+                processed_url_count=processed,
+                unreached_url_count=0,
+            )
 
     async def _fail_safely(
         self, job_id: uuid.UUID, fence: int, code: str = "SCANNER_ERROR"

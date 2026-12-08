@@ -158,6 +158,15 @@ async def scan(
         )
 
     await update(10, "resolve")
+    if cancel.is_set():
+        return _outcome(
+            status_code=None,
+            hops=0,
+            bytes_read=0,
+            started=started,
+            final_url=url,
+            progress=persisted,
+        )
     persisted = 10
 
     limit_seconds = scope.limits.request_timeout_ms / 1000
@@ -199,9 +208,12 @@ async def scan(
                 cancelled = True
                 break
 
-            hops += 1
             await update(progress, "connect")
+            if cancel.is_set():
+                cancelled = True
+                break
             persisted = progress
+            hops += 1
             received = 0
             try:
                 async with client.stream(
@@ -240,6 +252,9 @@ async def scan(
             _check_deadline(deadline)
             progress = min(90, progress + 20)
             await update(progress, "fetch")
+            if cancel.is_set():
+                cancelled = True
+                break
             persisted = progress
 
             if (
@@ -274,7 +289,27 @@ async def scan(
         )
 
     await update(95, "analyze")
+    if cancel.is_set():
+        return _outcome(
+            status_code=status,
+            hops=hops,
+            bytes_read=size,
+            started=started,
+            final_url=url,
+            progress=persisted,
+        )
+    persisted = 95
+
     await update(99, "report")
+    if cancel.is_set():
+        return _outcome(
+            status_code=status,
+            hops=hops,
+            bytes_read=size,
+            started=started,
+            final_url=url,
+            progress=persisted,
+        )
     return _outcome(
         status_code=status,
         hops=hops,

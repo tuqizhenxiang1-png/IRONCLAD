@@ -907,3 +907,101 @@ def test_mock_normalizes_valid_redirect_and_preserves_pinning_and_sni(
         "header_host": HOST,
         "sni": HOST,
     }
+
+
+def test_mock_cancel_during_connect_update_skips_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = asyncio.Event()
+    calls: list[int] = []
+    stages: list[str] = []
+
+    async def update(progress: int, stage: str) -> None:
+        stages.append(stage)
+        if stage == "connect":
+            cancel.set()
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    async def go() -> Any:
+        return await scan(
+            _job(),
+            _scope(),
+            update,
+            cancel,
+            transport=httpx.MockTransport(
+                lambda request: calls.append(1) or httpx.Response(200)
+            ),
+        )
+
+    outcome = asyncio.run(go())
+
+    assert calls == []
+    assert stages == ["resolve", "connect"]
+    assert outcome.status_code is None
+    assert outcome.hops == 0
+    assert outcome.progress == 10
+
+
+def test_mock_cancel_during_fetch_update_skips_final_stages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = asyncio.Event()
+    stages: list[str] = []
+
+    async def update(progress: int, stage: str) -> None:
+        stages.append(stage)
+        if stage == "fetch":
+            cancel.set()
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    async def go() -> Any:
+        return await scan(
+            _job(),
+            _scope(),
+            update,
+            cancel,
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, content=b"ok")
+            ),
+        )
+
+    outcome = asyncio.run(go())
+
+    assert stages == ["resolve", "connect", "fetch"]
+    assert outcome.status_code == 200
+    assert outcome.hops == 1
+    assert outcome.progress == 20
+
+
+def test_mock_cancel_during_analyze_update_skips_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = asyncio.Event()
+    stages: list[str] = []
+
+    async def update(progress: int, stage: str) -> None:
+        stages.append(stage)
+        if stage == "analyze":
+            cancel.set()
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    async def go() -> Any:
+        return await scan(
+            _job(),
+            _scope(),
+            update,
+            cancel,
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, content=b"ok")
+            ),
+        )
+
+    outcome = asyncio.run(go())
+
+    assert stages == ["resolve", "connect", "fetch", "analyze"]
+    assert outcome.status_code == 200
+    assert outcome.hops == 1
+    assert outcome.progress == 40
