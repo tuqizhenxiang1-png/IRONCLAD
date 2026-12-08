@@ -765,3 +765,145 @@ def test_deadline_checked_before_second_hop_send(monkeypatch: Any) -> None:
         assert len(seen) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"https://{HOST}/public/ok/../admin",
+        "/public/ok/%2e%2e/admin",
+        "/public/%61dmin",
+        "/public//admin",
+        "/public/ok\\admin",
+    ],
+)
+def test_mock_rejects_redirect_path_normalization_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+) -> None:
+    sent: list[str] = []
+    resolve_calls: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        resolve_calls.append(host)
+        return [MOCK_IP]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    scope = _scope(allowed_paths=["/public"], excluded_paths=["/public/admin"])
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, scope, url=f"https://{HOST}/public")
+
+    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert len(sent) == 1
+    assert len(resolve_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"ftp://{HOST}/public",
+        f"https://user:pass@{HOST}/public",
+        f"https://{HOST}:99999/public",
+        f"https://{HOST}:0/public",
+        f"https://{HOST}:/public",
+    ],
+)
+def test_mock_rejects_invalid_redirect_url(
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+) -> None:
+    sent: list[str] = []
+    resolve_calls: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        resolve_calls.append(host)
+        return [MOCK_IP]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    scope = _scope(allowed_paths=["/public"])
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, scope, url=f"https://{HOST}/public")
+
+    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert len(sent) == 1
+    assert len(resolve_calls) == 1
+
+
+def test_mock_rejects_redirect_to_uncompressed_excluded_ipv6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    excluded_v6 = "2606:2800:220:1:248:1893:25c8:1946"
+    uncompressed_v6 = "2606:2800:0220:0001:0248:1893:25c8:1946"
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(
+            302, headers={"location": f"https://[{uncompressed_v6}]/public"}
+        )
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    scope = _scope(
+        allowed_cidrs=["0.0.0.0/0", "::/0"],
+        allowed_paths=["/public"],
+        excluded_hosts=[excluded_v6],
+    )
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, scope, url=f"https://{HOST}/public")
+
+    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert len(sent) == 1
+
+
+def test_mock_normalizes_valid_redirect_and_preserves_pinning_and_sni(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "url_host": request.url.host,
+                "path": request.url.path,
+                "query": request.url.query,
+                "header_host": request.headers.get("host"),
+                "sni": request.extensions.get("sni_hostname"),
+            }
+        )
+        if len(seen) == 1:
+            return httpx.Response(
+                302,
+                headers={
+                    "location": f"https://{HOST.upper()}.:443/public/%6eext?k=1#frag"
+                },
+            )
+        return httpx.Response(200, content=b"ok")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    scope = _scope(allowed_paths=["/public"], excluded_paths=["/public/admin"])
+
+    outcome = _run(handler, scope, url=f"https://{HOST}/public")
+
+    assert outcome.status_code == 200
+    assert outcome.hops == 2
+    assert outcome.final_url == f"https://{HOST}/public/next?k=1"
+    assert seen[1] == {
+        "url_host": MOCK_IP,
+        "path": "/public/next",
+        "query": b"k=1",
+        "header_host": HOST,
+        "sni": HOST,
+    }

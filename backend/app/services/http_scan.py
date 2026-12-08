@@ -25,7 +25,11 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.models.scan_job import ScanJob
-from app.services.errors import ScanJobServiceError, ScopeViolationError
+from app.services.errors import (
+    InvalidTargetUrlError,
+    ScanJobServiceError,
+    ScopeViolationError,
+)
 from app.services.ip_gate import resolve_addresses, verify_resolved_ips
 from app.services.scope_snapshot import ScopeSnapshot
 from app.services.target_normalizer import normalize_target
@@ -173,21 +177,22 @@ async def scan(
             if hops >= scope.limits.max_requests:
                 raise ScanFailure("SCANNER_ERROR", "max_requests exceeded")
 
-            parts = urlsplit(url)
-            host = parts.hostname or ""
-            scheme = parts.scheme
-            port = parts.port or (443 if scheme == "https" else 80)
-            path = parts.path or "/"
-
             try:
+                current = normalize_target(url)
+                url = current.normalized_url
+                host = current.target_host
+                scheme = current.scheme
+                port = current.effective_port
+                path = current.path
+                query = urlsplit(current.normalized_url).query
                 scope.ensure_allowed(host, port, path)
                 addresses = await resolve_addresses(host, port)
                 verify_resolved_ips(scope, addresses)
-            except (ScopeViolationError, OSError) as exc:
+            except (InvalidTargetUrlError, ScopeViolationError, OSError) as exc:
                 raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
             _check_deadline(deadline)
 
-            pinned = _pinned_url(addresses[0], port, scheme, path, parts.query)
+            pinned = _pinned_url(addresses[0], port, scheme, path, query)
 
             # DNS 解決中にキャンセルされた場合も update を呼ばない
             if cancel.is_set():
