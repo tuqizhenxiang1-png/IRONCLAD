@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import Final
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -189,28 +189,55 @@ async def fail_stale_queued(
 ) -> int:
     """リース未取得のまま放置された queued を failed にする。
 
-    隔離中ホストは対象外（解除待ちが正常なため）。1 件ごとに独立トランザクション。
+    隔離中ホストは対象外（解除待ちが正常なため）。1 件ごとに独立トランザクションで
+    行ロック -> Host Advisory Lock -> 隔離再確認 -> 遷移の順に処理する。
     """
-    stale_ids = (
-        await session.execute(
-            select(ScanJob.id)
-            .where(
+    failed = 0
+    skipped_ids: set[uuid.UUID] = set()
+    for _ in range(limit):
+        job_id: uuid.UUID | None = None
+        try:
+            conditions = [
                 ScanJob.status == "queued",
                 ScanJob.lease_owner.is_(None),
                 ScanJob.created_at
                 < func.now() - text("make_interval(secs => :s)"),
-                ScanJob.target_host.not_in(select(ScanHostQuarantine.target_host)),
-            )
-            .order_by(ScanJob.created_at)
-            .limit(limit)
-            .execution_options(synchronize_session=False)
-            .params(s=older_than_seconds)
-        )
-    ).scalars().all()
+                ~exists().where(
+                    ScanHostQuarantine.target_host == ScanJob.target_host
+                ),
+            ]
+            if skipped_ids:
+                conditions.append(ScanJob.id.not_in(skipped_ids))
 
-    failed = 0
-    for job_id in stale_ids:
-        try:
+            candidate = (
+                await session.execute(
+                    select(ScanJob.id, ScanJob.target_host, ScanJob.fence)
+                    .where(*conditions)
+                    .order_by(ScanJob.created_at.asc(), ScanJob.id.asc())
+                    .limit(1)
+                    .with_for_update(skip_locked=True)
+                    .params(s=older_than_seconds)
+                )
+            ).first()
+            if candidate is None:
+                await session.rollback()
+                break
+
+            job_id, job_host, fence = candidate
+            await acquire_host_lock(session, job_host)
+
+            quarantined = (
+                await session.execute(
+                    select(ScanHostQuarantine.target_host).where(
+                        ScanHostQuarantine.target_host == job_host
+                    )
+                )
+            ).first()
+            if quarantined is not None:
+                await session.rollback()
+                skipped_ids.add(job_id)
+                continue
+
             await transition_job(
                 session,
                 job_id=job_id,
@@ -218,8 +245,9 @@ async def fail_stale_queued(
                 new_status="failed",
                 actor="system",
                 event_type="scan_failed",
-                expected_fence=0,
+                expected_fence=fence,
                 error_code="STALE_QUEUED",
+                metadata={"error_code": "STALE_QUEUED"},
                 planned_url_count=1,
                 processed_url_count=1,
                 unreached_url_count=1,
@@ -229,4 +257,9 @@ async def fail_stale_queued(
             failed += 1
         except ScanJobServiceError:
             await session.rollback()
+            if job_id is not None:
+                skipped_ids.add(job_id)
+        except BaseException:
+            await session.rollback()
+            raise
     return failed

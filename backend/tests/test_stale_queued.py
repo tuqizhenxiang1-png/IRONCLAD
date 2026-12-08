@@ -49,12 +49,12 @@ def test_stale_queued_is_failed() -> None:
                 ) == (1, 1, 1)
                 events = (
                     await owner.execute(
-                        select(ScanJobEvent.event_type).where(
-                            ScanJobEvent.job_id == job.id
-                        )
+                        select(
+                            ScanJobEvent.event_type, ScanJobEvent.event_metadata
+                        ).where(ScanJobEvent.job_id == job.id)
                     )
-                ).scalars().all()
-                assert "scan_failed" in events
+                ).all()
+                assert ("scan_failed", {"error_code": "STALE_QUEUED"}) in events
         finally:
             async with pg_session() as owner:
                 await purge_host(owner, host)
@@ -74,6 +74,7 @@ def test_fresh_queued_is_untouched() -> None:
 
             async with pg_session() as session:
                 assert await fail_stale_queued(session) == 0
+                assert session.in_transaction() is False
 
             async with pg_session() as owner:
                 row = await owner.get(ScanJob, job.id)
@@ -104,6 +105,7 @@ def test_quarantined_host_is_untouched() -> None:
 
             async with pg_session() as session:
                 assert await fail_stale_queued(session) == 0
+                assert session.in_transaction() is False
 
             async with pg_session() as owner:
                 row = await owner.get(ScanJob, job.id)
