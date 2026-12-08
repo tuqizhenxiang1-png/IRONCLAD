@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Iterable
 
-_METADATA_V4: Final = ipaddress.ip_address("169.254.169.254")
+_METADATA_IPS: Final = frozenset(
+    (
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    )
+)
 
 _PRIVATE_NETWORKS: Final = tuple(
     ipaddress.ip_network(value)
@@ -30,12 +35,16 @@ _RESERVED_NETWORKS: Final = tuple(
         "100.64.0.0/10",
         "192.0.2.0/24",
         "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
         "240.0.0.0/4",
         "2001:db8::/32",
         "2002::/16",
         "2001::/32",
         "64:ff9b::/96",
         "::/128",
+        "ff00::/8",
     )
 )
 
@@ -87,7 +96,7 @@ def judge_ip(
         return IpDecision(False, IpReason.EXCLUDED_CIDR)
     if addr.is_loopback and not allow_localhost:
         return IpDecision(False, IpReason.LOOPBACK)
-    if addr == _METADATA_V4:
+    if addr in _METADATA_IPS:
         return IpDecision(False, IpReason.METADATA_IP)
     if _in(addr, _PRIVATE_NETWORKS) and not allow_private:
         return IpDecision(False, IpReason.PRIVATE)

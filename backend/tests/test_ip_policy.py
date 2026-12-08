@@ -110,3 +110,48 @@ def test_judge_all_empty_has_no_reason() -> None:
 def test_invalid_address_raises(address: str) -> None:
     with pytest.raises(ValueError):
         _judge(address)
+
+
+def test_rule3_ipv6_imds_rejected_even_when_private_allowed() -> None:
+    decision = _judge(
+        "fd00:ec2::254",
+        allowed_cidrs=["fc00::/7", "::/0"],
+        allow_localhost=True,
+        allow_private=True,
+    )
+    assert not decision.allowed
+    assert decision.reason is IpReason.METADATA_IP
+
+
+def test_rule1_beats_ipv6_imds_when_explicitly_excluded() -> None:
+    decision = _judge(
+        "fd00:ec2::254",
+        excluded_cidrs=["fd00:ec2::254/128"],
+        allow_private=True,
+    )
+    assert not decision.allowed
+    assert decision.reason is IpReason.EXCLUDED_CIDR
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "224.0.0.1",
+        "239.255.255.250",
+        "ff00::1",
+        "ff02::1",
+        "198.51.100.1",
+        "203.0.113.1",
+    ],
+)
+def test_rule6_multicast_and_test_nets_rejected_even_when_flags_true(
+    address: str,
+) -> None:
+    decision = _judge(
+        address,
+        allowed_cidrs=_ALL,
+        allow_localhost=True,
+        allow_private=True,
+    )
+    assert not decision.allowed
+    assert decision.reason is IpReason.RESERVED

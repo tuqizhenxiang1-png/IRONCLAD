@@ -9,7 +9,17 @@ import pytest
 from pydantic import ValidationError
 
 from app.services.errors import ScopeViolationError
-from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+from app.services.event_metadata import validate_metadata
+from app.services.scope_snapshot import (
+    MAX_DEPTH_LIMIT,
+    MAX_REDIRECTS_LIMIT,
+    MAX_REQUEST_TIMEOUT_MS,
+    MAX_REQUESTS_LIMIT,
+    MAX_RESPONSE_BYTES_LIMIT,
+    MAX_TOTAL_TIMEOUT_MS,
+    ScopeLimits,
+    ScopeSnapshot,
+)
 from app.services.target_normalizer import normalize_target
 
 HOST = "a.example.com"
@@ -271,7 +281,7 @@ def test_ensure_allowed_rejects_port() -> None:
 
 
 def test_ensure_allowed_accepts_ip_in_cidr() -> None:
-    _scope().ensure_allowed("10.1.2.3", 443, "/")
+    _scope(allow_private=True).ensure_allowed("10.1.2.3", 443, "/")
 
 
 def test_ensure_allowed_rejects_ip_outside_cidr() -> None:
@@ -335,12 +345,38 @@ def test_encoded_slash_is_not_a_separator() -> None:
 # --- S3: allow_localhost / allow_private ---
 
 
-def test_defaults_preserve_legacy_behaviour() -> None:
+def test_defaults_disallow_localhost_and_private() -> None:
     scope = _scope()
 
-    assert scope.allow_localhost is True
-    assert scope.allow_private is True
-    scope.ensure_allowed("10.1.2.3", 443, "/")
+    assert scope.allow_localhost is False
+    assert scope.allow_private is False
+    with pytest.raises(ScopeViolationError, match="PRIVATE"):
+        scope.ensure_allowed("10.1.2.3", 443, "/")
+
+    loopback_scope = _scope(allowed_cidrs=["127.0.0.0/8"])
+    with pytest.raises(ScopeViolationError, match="LOOPBACK"):
+        loopback_scope.ensure_allowed("127.0.0.1", 443, "/")
+
+
+def test_explicit_allow_localhost_and_private_permit_matching_cidr() -> None:
+    private_scope = _scope(allowed_cidrs=["10.0.0.0/8"], allow_private=True)
+    private_scope.ensure_allowed("10.1.2.3", 443, "/")
+
+    loopback_scope = _scope(allowed_cidrs=["127.0.0.0/8"], allow_localhost=True)
+    loopback_scope.ensure_allowed("127.0.0.1", 443, "/")
+
+
+def test_legacy_jsonb_without_allow_flags_defaults_to_false() -> None:
+    legacy = _scope().to_json_dict()
+    del legacy["allow_localhost"]
+    del legacy["allow_private"]
+
+    restored = ScopeSnapshot.model_validate(legacy)
+
+    assert restored.allow_localhost is False
+    assert restored.allow_private is False
+    with pytest.raises(ScopeViolationError, match="PRIVATE"):
+        restored.ensure_allowed("10.1.2.3", 443, "/")
 
 
 def test_allow_private_false_rejects_private() -> None:
@@ -391,7 +427,7 @@ def test_allow_flags_are_strict_bool() -> None:
 
 
 def test_allow_flags_roundtrip_in_json() -> None:
-    scope = _scope(allow_private=False, allow_localhost=False)
+    scope = _scope(allow_private=True, allow_localhost=True)
 
     restored = ScopeSnapshot(**json.loads(scope.model_dump_json()))
 
@@ -420,3 +456,90 @@ def test_total_timeout_ms_requires_positive_int(value: Any) -> None:
                 max_response_bytes=1,
             )
         )
+
+
+def test_limits_accept_exact_upper_bounds() -> None:
+    scope = _scope(
+        max_redirects=MAX_REDIRECTS_LIMIT,
+        limits=ScopeLimits(
+            max_requests=MAX_REQUESTS_LIMIT,
+            max_depth=MAX_DEPTH_LIMIT,
+            request_timeout_ms=MAX_REQUEST_TIMEOUT_MS,
+            total_timeout_ms=MAX_TOTAL_TIMEOUT_MS,
+            max_response_bytes=MAX_RESPONSE_BYTES_LIMIT,
+        ),
+    )
+
+    assert scope.max_redirects == 10
+    assert scope.limits.max_requests == 100
+    assert scope.limits.max_depth == 10
+    assert scope.limits.request_timeout_ms == 30_000
+    assert scope.limits.total_timeout_ms == 900_000
+    assert scope.limits.max_response_bytes == 10_000_000
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_requests", MAX_REQUESTS_LIMIT + 1),
+        ("max_depth", MAX_DEPTH_LIMIT + 1),
+        ("request_timeout_ms", MAX_REQUEST_TIMEOUT_MS + 1),
+        ("total_timeout_ms", MAX_TOTAL_TIMEOUT_MS + 1),
+        ("max_response_bytes", MAX_RESPONSE_BYTES_LIMIT + 1),
+    ],
+)
+def test_limits_reject_above_upper_bound(field: str, value: int) -> None:
+    kwargs = {
+        "max_requests": 10,
+        "max_depth": 2,
+        "request_timeout_ms": 5_000,
+        "total_timeout_ms": 600_000,
+        "max_response_bytes": 100_000,
+        field: value,
+    }
+    with pytest.raises(ValidationError):
+        ScopeLimits(**kwargs)
+
+
+def test_max_redirects_rejects_above_upper_bound() -> None:
+    with pytest.raises(ValidationError):
+        _scope(max_redirects=MAX_REDIRECTS_LIMIT + 1)
+
+
+def test_max_cumulative_bytes_fits_event_metadata_limit() -> None:
+    cumulative = MAX_REQUESTS_LIMIT * MAX_RESPONSE_BYTES_LIMIT
+    assert cumulative <= 1_000_000_000
+    metadata = validate_metadata(
+        "scan_completed",
+        {
+            "progress": 100,
+            "status_code": 200,
+            "hops": MAX_REQUESTS_LIMIT,
+            "bytes_read": cumulative,
+        },
+    )
+    assert metadata["hops"] == 100
+    assert metadata["bytes_read"] == 1_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("address", "expected_reason"),
+    [
+        ("fd00:ec2::254", "METADATA_IP"),
+        ("224.0.0.1", "RESERVED"),
+        ("ff02::1", "RESERVED"),
+        ("198.51.100.1", "RESERVED"),
+        ("203.0.113.1", "RESERVED"),
+    ],
+)
+def test_dangerous_destinations_rejected_even_when_flags_true(
+    address: str, expected_reason: str
+) -> None:
+    scope = _scope(
+        allowed_cidrs=["0.0.0.0/0", "::/0"],
+        allow_localhost=True,
+        allow_private=True,
+    )
+
+    with pytest.raises(ScopeViolationError, match=expected_reason):
+        scope.ensure_allowed(address, 443, "/")

@@ -3,8 +3,8 @@
 内部データも不変（tuple）にする。`frozen=True` だけでは list の破壊的変更を防げないため。
 `to_json_dict()` は JSONB 用に list/dict へ変換した新しい値を返す。
 
-`allow_localhost` / `allow_private` の既定は True（旧実装と同じ「allowed_cidrs に
-あれば許可」を維持する）。False にすると loopback / private 規則が有効になる。
+`allow_localhost` / `allow_private` の既定は False（明示的に True を指定したときのみ
+loopback / private 規則を解除する）。許可には `allowed_cidrs` 該当が別途必要。
 """
 
 from __future__ import annotations
@@ -21,9 +21,20 @@ from app.services.target_normalizer import normalize_host, normalize_path, path_
 
 _ALLOWED_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD"})
 
+MAX_REQUESTS_LIMIT: Final[int] = 100
+MAX_DEPTH_LIMIT: Final[int] = 10
+MAX_REQUEST_TIMEOUT_MS: Final[int] = 30_000
+MAX_TOTAL_TIMEOUT_MS: Final[int] = 900_000
+MAX_RESPONSE_BYTES_LIMIT: Final[int] = 10_000_000
+MAX_REDIRECTS_LIMIT: Final[int] = 10
+
 Port = Annotated[StrictInt, Field(ge=1, le=65535)]
-PositiveInt = Annotated[StrictInt, Field(gt=0)]
-NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+MaxRequestsInt = Annotated[StrictInt, Field(gt=0, le=MAX_REQUESTS_LIMIT)]
+MaxDepthInt = Annotated[StrictInt, Field(gt=0, le=MAX_DEPTH_LIMIT)]
+RequestTimeoutMsInt = Annotated[StrictInt, Field(gt=0, le=MAX_REQUEST_TIMEOUT_MS)]
+TotalTimeoutMsInt = Annotated[StrictInt, Field(gt=0, le=MAX_TOTAL_TIMEOUT_MS)]
+MaxResponseBytesInt = Annotated[StrictInt, Field(gt=0, le=MAX_RESPONSE_BYTES_LIMIT)]
+MaxRedirectsInt = Annotated[StrictInt, Field(ge=0, le=MAX_REDIRECTS_LIMIT)]
 
 
 class ScopeLimits(BaseModel):
@@ -31,11 +42,11 @@ class ScopeLimits(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    max_requests: PositiveInt
-    max_depth: PositiveInt
-    request_timeout_ms: PositiveInt
-    total_timeout_ms: PositiveInt
-    max_response_bytes: PositiveInt
+    max_requests: MaxRequestsInt
+    max_depth: MaxDepthInt
+    request_timeout_ms: RequestTimeoutMsInt
+    total_timeout_ms: TotalTimeoutMsInt
+    max_response_bytes: MaxResponseBytesInt
 
 
 def _reject_duplicates(values: tuple[Any, ...], label: str) -> None:
@@ -64,11 +75,11 @@ class ScopeSnapshot(BaseModel):
     excluded_cidrs: tuple[str, ...]
     excluded_paths: tuple[str, ...]
     allow_redirects: StrictBool
-    max_redirects: NonNegativeInt
+    max_redirects: MaxRedirectsInt
     allowed_methods: Annotated[tuple[str, ...], Field(min_length=1)]
     limits: ScopeLimits
-    allow_localhost: StrictBool = True
-    allow_private: StrictBool = True
+    allow_localhost: StrictBool = False
+    allow_private: StrictBool = False
 
     @field_validator("allowed_hosts", "excluded_hosts")
     @classmethod
