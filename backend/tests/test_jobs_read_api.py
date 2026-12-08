@@ -169,6 +169,104 @@ def test_events_are_returned_in_order(client: TestClient) -> None:
 
 
 @pytest.mark.integration
+def test_events_ordered_by_occurred_at_even_with_reversed_uuids(
+    client: TestClient,
+) -> None:
+    host = f"r{uuid.uuid4().hex[:8]}.example.com"
+    id_late, id_mid, id_early = sorted(uuid.uuid4() for _ in range(3))
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job_id = await _job(owner, host)
+                await owner.execute(
+                    text("DELETE FROM scan_job_events WHERE job_id = :i"),
+                    {"i": job_id},
+                )
+                # 発生時刻と逆順の UUID を明示して挿入する
+                await owner.execute(
+                    text(
+                        "INSERT INTO scan_job_events "
+                        "(id, job_id, event_type, from_status, to_status, actor, fence, occurred_at) "
+                        "VALUES "
+                        "(:id_late, :j, 'scan_completed', 'running', 'completed', 'worker', 1, "
+                        " now() + interval '20 seconds'), "
+                        "(:id_early, :j, 'job_created', NULL, 'queued', 'system', 0, now()), "
+                        "(:id_mid, :j, 'validation_passed', 'validating', 'running', 'worker', 1, "
+                        " now() + interval '10 seconds')"
+                    ),
+                    {
+                        "j": job_id,
+                        "id_early": id_early,
+                        "id_mid": id_mid,
+                        "id_late": id_late,
+                    },
+                )
+                await owner.commit()
+
+            response = client.get(f"/jobs/{job_id}/events")
+
+            assert response.status_code == 200
+            items = response.json()["items"]
+            assert [item["event_type"] for item in items] == [
+                "job_created",
+                "validation_passed",
+                "scan_completed",
+            ]
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_events_with_same_occurred_at_tiebreak_by_id_asc(
+    client: TestClient,
+) -> None:
+    host = f"r{uuid.uuid4().hex[:8]}.example.com"
+    id_low, id_high = sorted(uuid.uuid4() for _ in range(2))
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job_id = await _job(owner, host)
+                await owner.execute(
+                    text("DELETE FROM scan_job_events WHERE job_id = :i"),
+                    {"i": job_id},
+                )
+                await owner.execute(
+                    text(
+                        "INSERT INTO scan_job_events "
+                        "(id, job_id, event_type, from_status, to_status, actor, fence, occurred_at) "
+                        "VALUES "
+                        "(:id_high, :j, 'validation_started', 'validating', 'validating', 'worker', 1, now()), "
+                        "(:id_low, :j, 'lease_acquired', 'queued', 'validating', 'worker', 1, now())"
+                    ),
+                    {
+                        "j": job_id,
+                        "id_low": id_low,
+                        "id_high": id_high,
+                    },
+                )
+                await owner.commit()
+
+            response = client.get(f"/jobs/{job_id}/events")
+
+            assert response.status_code == 200
+            items = response.json()["items"]
+            assert [item["event_type"] for item in items] == [
+                "lease_acquired",
+                "validation_started",
+            ]
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
 def test_events_of_other_org_is_404(client: TestClient) -> None:
     host = f"r{uuid.uuid4().hex[:8]}.example.com"
 

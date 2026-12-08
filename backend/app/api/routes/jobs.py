@@ -329,7 +329,7 @@ async def list_scan_job_events(
                 ScanJobEvent.occurred_at,
             )
             .where(ScanJobEvent.job_id == job_id)
-            .order_by(ScanJobEvent.id)
+            .order_by(ScanJobEvent.occurred_at.asc(), ScanJobEvent.id.asc())
             .limit(limit)
         )
     ).all()
