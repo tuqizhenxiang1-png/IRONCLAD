@@ -27,7 +27,7 @@ from app.models.base import Base
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 INITIAL_REVISION = "4f3c1a9b7d2e"
-HEAD_REVISION = "p9f3d6a1c8e2"
+HEAD_REVISION = "q1a4e7b2d9f3"
 
 _RAW_URL = (
     "postgresql://postgres.ref:s3cretpw@db.example.supabase.co:5432/postgres?sslmode=require"

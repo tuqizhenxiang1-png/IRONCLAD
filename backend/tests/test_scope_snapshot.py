@@ -31,6 +31,7 @@ def _kwargs(**overrides: Any) -> dict[str, Any]:
             max_requests=100,
             max_depth=3,
             request_timeout_ms=10_000,
+            total_timeout_ms=600_000,
             max_response_bytes=1_000_000,
         ),
     }
@@ -76,6 +77,7 @@ def test_limits_extra_key_rejected() -> None:
             max_requests=1,
             max_depth=1,
             request_timeout_ms=1,
+            total_timeout_ms=1,
             max_response_bytes=1,
             unknown=1,
         )
@@ -188,6 +190,7 @@ def test_limits_must_be_positive(value: int) -> None:
                 max_requests=value,
                 max_depth=1,
                 request_timeout_ms=1,
+                total_timeout_ms=1,
                 max_response_bytes=1,
             )
         )
@@ -220,6 +223,30 @@ def test_json_roundtrip() -> None:
     restored = ScopeSnapshot(**json.loads(scope.model_dump_json()))
 
     assert restored == scope
+
+
+def test_limits_require_total_timeout_ms() -> None:
+    with pytest.raises(ValidationError):
+        ScopeLimits(
+            max_requests=1,
+            max_depth=1,
+            request_timeout_ms=1,
+            max_response_bytes=1,
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "600000"])
+def test_total_timeout_ms_requires_positive_int(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        _scope(
+            limits=ScopeLimits(
+                max_requests=1,
+                max_depth=1,
+                request_timeout_ms=1,
+                total_timeout_ms=value,
+                max_response_bytes=1,
+            )
+        )
 
 
 def test_to_json_dict_uses_lists() -> None:
@@ -369,3 +396,27 @@ def test_allow_flags_roundtrip_in_json() -> None:
     restored = ScopeSnapshot(**json.loads(scope.model_dump_json()))
 
     assert restored == scope
+
+
+def test_limits_require_total_timeout_ms() -> None:
+    with pytest.raises(ValidationError):
+        ScopeLimits(
+            max_requests=1,
+            max_depth=1,
+            request_timeout_ms=1,
+            max_response_bytes=1,
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "600000"])
+def test_total_timeout_ms_requires_positive_int(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        _scope(
+            limits=ScopeLimits(
+                max_requests=1,
+                max_depth=1,
+                request_timeout_ms=1,
+                total_timeout_ms=value,
+                max_response_bytes=1,
+            )
+        )

@@ -81,6 +81,7 @@ def _scope(host: str, *, path: str = "/") -> ScopeSnapshot:
             max_requests=100,
             max_depth=3,
             request_timeout_ms=10_000,
+            total_timeout_ms=600_000,
             max_response_bytes=1_000_000,
         ),
     )

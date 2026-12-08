@@ -34,6 +34,7 @@ class ScopeLimits(BaseModel):
     max_requests: PositiveInt
     max_depth: PositiveInt
     request_timeout_ms: PositiveInt
+    total_timeout_ms: PositiveInt
     max_response_bytes: PositiveInt
 
 

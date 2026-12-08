@@ -94,6 +94,12 @@ def _select_method(scope: ScopeSnapshot) -> str:
     raise ScanFailure("SCANNER_ERROR", "no allowed method")
 
 
+def _check_deadline(deadline: float) -> None:
+    """総所要時間の上限を超えていれば TIMEOUT で打ち切る。"""
+    if time.monotonic() >= deadline:
+        raise ScanFailure("TIMEOUT", "total timeout exceeded")
+
+
 def _outcome(
     *,
     status_code: int | None,
@@ -125,6 +131,8 @@ async def scan(
     target = normalize_target(job.target_url)
     method = _select_method(scope)
     started = time.monotonic()
+    deadline = started + scope.limits.total_timeout_ms / 1000
+    _check_deadline(deadline)
 
     url = target.normalized_url
     hops = 0
@@ -160,6 +168,7 @@ async def scan(
             if cancel.is_set():
                 cancelled = True
                 break
+            _check_deadline(deadline)
 
             if hops >= scope.limits.max_requests:
                 raise ScanFailure("SCANNER_ERROR", "max_requests exceeded")
@@ -176,6 +185,7 @@ async def scan(
                 verify_resolved_ips(scope, addresses)
             except (ScopeViolationError, OSError) as exc:
                 raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
+            _check_deadline(deadline)
 
             pinned = _pinned_url(addresses[0], port, scheme, path, parts.query)
 
@@ -204,6 +214,7 @@ async def scan(
                         async for chunk in response.aiter_bytes():
                             size += len(chunk)
                             received += len(chunk)
+                            _check_deadline(deadline)
                             if received > scope.limits.max_response_bytes:
                                 raise ScanFailure(
                                     "SCANNER_ERROR", "max_response_bytes exceeded"
@@ -221,6 +232,7 @@ async def scan(
                 cancelled = True
                 break
 
+            _check_deadline(deadline)
             progress = min(90, progress + 20)
             await update(progress, "fetch")
             persisted = progress

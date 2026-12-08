@@ -39,6 +39,7 @@ def _scope(**overrides: Any) -> ScopeSnapshot:
             max_requests=10,
             max_depth=2,
             request_timeout_ms=5000,
+            total_timeout_ms=600_000,
             max_response_bytes=100000,
         ),
     }
@@ -257,6 +258,7 @@ def test_mock_stops_at_max_requests(monkeypatch: pytest.MonkeyPatch) -> None:
             max_requests=1,
             max_depth=2,
             request_timeout_ms=5000,
+            total_timeout_ms=600_000,
             max_response_bytes=100000,
         )))
 
@@ -276,6 +278,7 @@ def test_mock_rejects_body_over_max_response_bytes(
                 max_requests=10,
                 max_depth=2,
                 request_timeout_ms=5000,
+                total_timeout_ms=600_000,
                 max_response_bytes=4,
             )),
         )
@@ -369,6 +372,7 @@ def _example_scope() -> "object":
             max_requests=5,
             max_depth=1,
             request_timeout_ms=10_000,
+            total_timeout_ms=600_000,
             max_response_bytes=1_000_000,
         ),
     )
@@ -440,6 +444,7 @@ def _fallback_scope(methods: tuple[str, ...] = ("GET", "HEAD"), max_requests: in
             max_requests=max_requests,
             max_depth=1,
             request_timeout_ms=10_000,
+            total_timeout_ms=600_000,
             max_response_bytes=1_000_000,
         ),
     )
@@ -590,3 +595,173 @@ def test_fallback_consumes_request_budget(monkeypatch) -> None:
 
     asyncio.run(scenario())
     assert seen == ["GET"]
+
+
+class _Clock:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def monotonic(self) -> float:
+        return self.value
+
+
+async def _fixed_resolver(host: str, port: int) -> list[str]:
+    return ["93.184.216.34"]
+
+
+def _deadline_job() -> Any:
+    return ScanJob(target_url="https://d.example.com/")
+
+
+def _deadline_scope(total_timeout_ms: int) -> Any:
+    return ScopeSnapshot(
+        allowed_hosts=["d.example.com"],
+        allowed_cidrs=["0.0.0.0/0"],
+        allowed_ports=[443],
+        allowed_paths=["/"],
+        excluded_hosts=[],
+        excluded_cidrs=[],
+        excluded_paths=[],
+        allow_redirects=True,
+        max_redirects=3,
+        allowed_methods=["GET"],
+        limits=ScopeLimits(
+            max_requests=10,
+            max_depth=3,
+            request_timeout_ms=10_000,
+            total_timeout_ms=total_timeout_ms,
+            max_response_bytes=1_000_000,
+        ),
+    )
+
+
+async def _run_scan(handler: Any, total_timeout_ms: int) -> Any:
+    async def _noop_update(progress: int, stage: str) -> None:
+        return None
+
+    return await scan_module.scan(
+        _deadline_job(),
+        _deadline_scope(total_timeout_ms),
+        _noop_update,
+        asyncio.Event(),
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_deadline_not_reached_completes(monkeypatch: Any) -> None:
+    clock = _Clock(100.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+    monkeypatch.setattr(scan_module, "resolve_addresses", _fixed_resolver)
+
+    seen: list[str] = []
+
+    def handler(request: Any) -> Any:
+        seen.append(request.method)
+        return httpx.Response(200, content=b"ok")
+
+    async def scenario() -> None:
+        outcome = await _run_scan(handler, 1_000)
+        assert outcome.status_code == 200
+        assert seen == ["GET"]
+
+    asyncio.run(scenario())
+
+
+def test_deadline_exactly_reached_is_timeout(monkeypatch: Any) -> None:
+    clock = _Clock(100.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+    monkeypatch.setattr(scan_module, "resolve_addresses", _fixed_resolver)
+
+    def handler(request: Any) -> Any:
+        clock.value = 101.0
+        return httpx.Response(200, content=b"ok")
+
+    async def scenario() -> None:
+        with pytest.raises(ScanFailure) as excinfo:
+            await _run_scan(handler, 1_000)
+        assert excinfo.value.code == "TIMEOUT"
+
+    asyncio.run(scenario())
+
+
+def test_deadline_exceeded_is_timeout(monkeypatch: Any) -> None:
+    clock = _Clock(100.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+    monkeypatch.setattr(scan_module, "resolve_addresses", _fixed_resolver)
+
+    def handler(request: Any) -> Any:
+        clock.value = 102.5
+        return httpx.Response(200, content=b"ok")
+
+    async def scenario() -> None:
+        with pytest.raises(ScanFailure) as excinfo:
+            await _run_scan(handler, 1_000)
+        assert excinfo.value.code == "TIMEOUT"
+
+    asyncio.run(scenario())
+
+
+def test_deadline_crossed_during_http_wait_is_timeout(monkeypatch: Any) -> None:
+    clock = _Clock(100.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+    monkeypatch.setattr(scan_module, "resolve_addresses", _fixed_resolver)
+
+    async def handler(request: Any) -> Any:
+        await asyncio.sleep(0.01)
+        clock.value = 101.5
+        return httpx.Response(200, content=b"late but 200")
+
+    async def scenario() -> None:
+        with pytest.raises(ScanFailure) as excinfo:
+            await _run_scan(handler, 1_000)
+        assert excinfo.value.code == "TIMEOUT"
+
+    asyncio.run(scenario())
+
+
+def test_deadline_already_passed_sends_nothing(monkeypatch: Any) -> None:
+    clock = _Clock(200.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+
+    async def slow_resolver(host: str, port: int) -> list[str]:
+        clock.value = 201.5
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", slow_resolver)
+
+    seen: list[str] = []
+
+    def handler(request: Any) -> Any:
+        seen.append(request.method)
+        return httpx.Response(200, content=b"ok")
+
+    async def scenario() -> None:
+        with pytest.raises(ScanFailure) as excinfo:
+            await _run_scan(handler, 1_000)
+        assert excinfo.value.code == "TIMEOUT"
+        assert seen == []
+
+    asyncio.run(scenario())
+
+
+def test_deadline_checked_before_second_hop_send(monkeypatch: Any) -> None:
+    clock = _Clock(100.0)
+    monkeypatch.setattr(scan_module, "time", clock)
+    monkeypatch.setattr(scan_module, "resolve_addresses", _fixed_resolver)
+
+    seen: list[str] = []
+
+    def handler(request: Any) -> Any:
+        seen.append(request.method)
+        if len(seen) == 1:
+            clock.value = 101.5
+            return httpx.Response(302, headers={"location": "/next"})
+        return httpx.Response(200, content=b"ok")
+
+    async def scenario() -> None:
+        with pytest.raises(ScanFailure) as excinfo:
+            await _run_scan(handler, 1_000)
+        assert excinfo.value.code == "TIMEOUT"
+        assert len(seen) == 1
+
+    asyncio.run(scenario())

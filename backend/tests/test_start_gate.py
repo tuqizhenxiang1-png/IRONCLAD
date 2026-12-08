@@ -28,6 +28,7 @@ def _scope(host: str = "a.example.com", **overrides: object) -> ScopeSnapshot:
             max_requests=10,
             max_depth=2,
             request_timeout_ms=1000,
+            total_timeout_ms=600_000,
             max_response_bytes=1000,
         ),
     }

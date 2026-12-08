@@ -44,6 +44,7 @@ def _payload(host: str, **overrides: object) -> dict[str, object]:
                 "max_requests": 10,
                 "max_depth": 2,
                 "request_timeout_ms": 5000,
+                "total_timeout_ms": 600000,
                 "max_response_bytes": 100000,
             },
         },
