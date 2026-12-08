@@ -215,8 +215,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_credentials=False,
-            allow_methods=["GET"],
-            allow_headers=[REQUEST_ID_HEADER],
+            allow_methods=["GET", "POST"],
+            allow_headers=[REQUEST_ID_HEADER, "Content-Type"],
+            expose_headers=[REQUEST_ID_HEADER],
         )
 
     # CORS より外側に置き、CORS が生成したレスポンスにもヘッダーを付ける。
