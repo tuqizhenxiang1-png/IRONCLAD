@@ -17,15 +17,15 @@ depends_on: Union[str, Sequence[str], None] = None
 
 DEFAULT_TOTAL_TIMEOUT_MS: int = 600_000
 
-BACKFILL_SQL: str = """
+BACKFILL_SQL: str = f"""
 UPDATE scan_jobs
    SET scope = jsonb_set(
            scope,
-           '{limits,total_timeout_ms}',
-           to_jsonb(600000),
+           '{{limits,total_timeout_ms}}',
+           to_jsonb({DEFAULT_TOTAL_TIMEOUT_MS}),
            true
        )
- WHERE scope #> '{limits,total_timeout_ms}' IS NULL
+ WHERE scope #> '{{limits,total_timeout_ms}}' IS NULL
 """
 
 REMOVE_SQL: str = """

@@ -11,9 +11,17 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from app.services.errors import ScopeViolationError
 from app.services.ip_policy import IpReason, judge_ip
@@ -47,6 +55,13 @@ class ScopeLimits(BaseModel):
     request_timeout_ms: RequestTimeoutMsInt
     total_timeout_ms: TotalTimeoutMsInt
     max_response_bytes: MaxResponseBytesInt
+
+    @model_validator(mode="after")
+    def _check_total_timeout(self) -> Self:
+        """総期限が 1 リクエストのタイムアウトを下回らないこと。"""
+        if self.total_timeout_ms < self.request_timeout_ms:
+            raise ValueError("total_timeout_ms must be >= request_timeout_ms")
+        return self
 
 
 def _reject_duplicates(values: tuple[Any, ...], label: str) -> None:

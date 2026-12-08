@@ -73,6 +73,7 @@ def test_upgrade_backfills_missing_key() -> None:
                 assert scope["limits"]["total_timeout_ms"] == 600_000
                 ScopeSnapshot.model_validate(scope)
             finally:
+                await session.rollback()
                 await purge_host(session, host)
 
     run_pg(scenario)
@@ -98,6 +99,7 @@ def test_upgrade_is_idempotent() -> None:
                     == 600_000
                 )
             finally:
+                await session.rollback()
                 await purge_host(session, host)
 
     run_pg(scenario)
@@ -123,6 +125,7 @@ def test_downgrade_removes_only_added_key() -> None:
                 assert limits["request_timeout_ms"] == 10_000
                 assert limits["max_response_bytes"] == 1_000_000
             finally:
+                await session.rollback()
                 await purge_host(session, host)
 
     run_pg(scenario)

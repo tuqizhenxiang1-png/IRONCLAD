@@ -628,7 +628,7 @@ def _deadline_scope(total_timeout_ms: int) -> Any:
         limits=ScopeLimits(
             max_requests=10,
             max_depth=3,
-            request_timeout_ms=10_000,
+            request_timeout_ms=min(10_000, total_timeout_ms),
             total_timeout_ms=total_timeout_ms,
             max_response_bytes=1_000_000,
         ),

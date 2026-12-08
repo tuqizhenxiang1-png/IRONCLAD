@@ -543,3 +543,14 @@ def test_dangerous_destinations_rejected_even_when_flags_true(
 
     with pytest.raises(ScopeViolationError, match=expected_reason):
         scope.ensure_allowed(address, 443, "/")
+
+
+def test_total_timeout_below_request_timeout_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ScopeLimits(
+            max_requests=10,
+            max_depth=1,
+            request_timeout_ms=10_000,
+            total_timeout_ms=9_999,
+            max_response_bytes=1_000,
+        )
