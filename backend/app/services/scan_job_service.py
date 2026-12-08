@@ -356,11 +356,12 @@ async def transition_job(
     requires_lease = key in LEASE_REQUIRED
 
     values: dict[str, Any] = {"status": new_status, "row_version": ScanJob.row_version + 1}
-    if (
+    counts_given = (
         planned_url_count is not None
         or processed_url_count is not None
         or unreached_url_count is not None
-    ):
+    )
+    if counts_given:
         if new_status not in TERMINAL_STATUSES:
             raise InvalidTransitionError(
                 "counts are only allowed on terminal transitions"
@@ -371,9 +372,32 @@ async def transition_job(
             or unreached_url_count is None
         ):
             raise InvalidTransitionError("counts must be given together")
+        if any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in (planned_url_count, processed_url_count, unreached_url_count)
+        ):
+            raise InvalidTransitionError("counts must be integers")
         if not 0 <= unreached_url_count <= processed_url_count <= planned_url_count:
             raise InvalidTransitionError(
                 "counts must satisfy 0 <= unreached <= processed <= planned"
+            )
+        if new_status == "completed" and not (
+            planned_url_count == 0
+            or (
+                processed_url_count == planned_url_count
+                and unreached_url_count == 0
+            )
+        ):
+            raise InvalidTransitionError(
+                "completed requires planned=0 or (processed=planned and unreached=0)"
+            )
+        if new_status == "partial" and not (
+            planned_url_count > 0
+            and processed_url_count == planned_url_count
+            and unreached_url_count > 0
+        ):
+            raise InvalidTransitionError(
+                "partial requires planned>0, processed=planned, and unreached>0"
             )
         values["planned_url_count"] = planned_url_count
         values["processed_url_count"] = processed_url_count
@@ -394,12 +418,32 @@ async def transition_job(
         values["lease_owner"] = None
         values["lease_expires_at"] = None
         if new_status == "completed":
-            values["progress"] = case(
-                (ScanJob.planned_url_count > 0, _PROGRESS_FROM_COUNTS),
-                else_=100,
-            )
+            if counts_given:
+                assert (
+                    planned_url_count is not None
+                    and processed_url_count is not None
+                )
+                values["progress"] = (
+                    processed_url_count * 100 // planned_url_count
+                    if planned_url_count > 0
+                    else 100
+                )
+            else:
+                values["progress"] = case(
+                    (ScanJob.planned_url_count > 0, _PROGRESS_FROM_COUNTS),
+                    else_=100,
+                )
         elif new_status == "partial":
-            values["progress"] = _PROGRESS_FROM_COUNTS
+            if counts_given:
+                assert (
+                    planned_url_count is not None
+                    and processed_url_count is not None
+                )
+                values["progress"] = (
+                    processed_url_count * 100 // planned_url_count
+                )
+            else:
+                values["progress"] = _PROGRESS_FROM_COUNTS
 
     conditions = [
         ScanJob.id == job_id,
@@ -411,10 +455,11 @@ async def transition_job(
         conditions.append(ScanJob.lease_expires_at > func.now())
     if progress is not None:
         conditions.append(ScanJob.progress <= progress)
-    if new_status == "completed":
-        conditions.append(_COMPLETION_CONDITION)
-    elif new_status == "partial":
-        conditions.append(_PARTIAL_CONDITION)
+    if not counts_given:
+        if new_status == "completed":
+            conditions.append(_COMPLETION_CONDITION)
+        elif new_status == "partial":
+            conditions.append(_PARTIAL_CONDITION)
 
     owns = _resolve_commit(session, commit)
     try:

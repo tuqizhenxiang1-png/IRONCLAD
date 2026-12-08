@@ -2137,3 +2137,129 @@ def test_counts_must_satisfy_ordering(
             await purge_host(session, job.target_host)
 
     run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_completed_with_new_counts_succeeds_when_old_counts_incomplete() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=3, processed=2, unreached=0)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="completed",
+                actor="worker",
+                event_type="scan_completed",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+                planned_url_count=3,
+                processed_url_count=3,
+                unreached_url_count=0,
+            )
+
+            assert updated.status == "completed"
+            assert updated.progress == 100
+            assert (
+                updated.planned_url_count,
+                updated.processed_url_count,
+                updated.unreached_url_count,
+            ) == (3, 3, 0)
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_partial_with_new_counts_succeeds_when_old_counts_zero() -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=0, processed=0, unreached=0)
+            updated = await transition_job(
+                session,
+                job_id=job.id,
+                expected_status="running",
+                new_status="partial",
+                actor="worker",
+                event_type="scan_partial",
+                expected_fence=0,
+                lease_owner=WORKER,
+                progress=100,
+                planned_url_count=2,
+                processed_url_count=2,
+                unreached_url_count=1,
+            )
+
+            assert updated.status == "partial"
+            assert updated.progress == 100
+            assert (
+                updated.planned_url_count,
+                updated.processed_url_count,
+                updated.unreached_url_count,
+            ) == (2, 2, 1)
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("planned", "processed", "unreached"),
+    [(1, 0, 0), (1, 1, 1)],
+)
+def test_completed_rejects_inconsistent_new_counts_when_old_planned_zero(
+    planned: int, processed: int, unreached: int
+) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=0, processed=0, unreached=0)
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="completed",
+                    actor="worker",
+                    event_type="scan_completed",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                    planned_url_count=planned,
+                    processed_url_count=processed,
+                    unreached_url_count=unreached,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("planned", "processed", "unreached"),
+    [(2, 2, 0), (2, 1, 1), (0, 0, 0)],
+)
+def test_partial_rejects_inconsistent_new_counts(
+    planned: int, processed: int, unreached: int
+) -> None:
+    async def scenario() -> None:
+        async with pg_session() as session:
+            job = await _running_job(session, planned=2, processed=2, unreached=1)
+            with pytest.raises(InvalidTransitionError):
+                await transition_job(
+                    session,
+                    job_id=job.id,
+                    expected_status="running",
+                    new_status="partial",
+                    actor="worker",
+                    event_type="scan_partial",
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=100,
+                    planned_url_count=planned,
+                    processed_url_count=processed,
+                    unreached_url_count=unreached,
+                )
+            await purge_host(session, job.target_host)
+
+    run_pg(scenario)

@@ -321,7 +321,7 @@ class Worker:
                 event_type="scan_completed",
                 progress=100,
                 metadata=_completed_metadata(outcome),
-                planned_url_count=1,
+                planned_url_count=processed,
                 processed_url_count=processed,
                 unreached_url_count=0,
             )
@@ -336,7 +336,7 @@ class Worker:
                 event_type="scan_completed",
                 progress=100,
                 metadata=_completed_metadata(outcome),
-                planned_url_count=1,
+                planned_url_count=processed,
                 processed_url_count=processed,
                 unreached_url_count=0,
             )
