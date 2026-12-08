@@ -566,12 +566,12 @@ async def update_progress(
 
     owns = _resolve_commit(session, commit)
 
-    # 後退判定を直列化する。ロック解放後に WHERE が最新行で再評価される。
-    await session.execute(
-        select(ScanJob.id).where(ScanJob.id == job_id).with_for_update()
-    )
-
     try:
+        # 後退判定を直列化する。ロック解放後に WHERE が最新行で再評価される。
+        await session.execute(
+            select(ScanJob.id).where(ScanJob.id == job_id).with_for_update()
+        )
+
         result = await session.execute(
             update(ScanJob)
             .where(*conditions)

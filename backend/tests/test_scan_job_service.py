@@ -23,6 +23,7 @@ from app.services.errors import (
     InvalidTargetUrlError,
     InvalidTransitionError,
     InvalidWorkerIdError,
+    JobNotFoundError,
     LeaseExpiredError,
     LeaseOwnerMismatchError,
     ProgressRegressionError,
@@ -2261,5 +2262,48 @@ def test_partial_rejects_inconsistent_new_counts(
                     unreached_url_count=unreached,
                 )
             await purge_host(session, job.target_host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_update_progress_rollback_on_owned_transaction() -> None:
+    """自前トランザクションでロック後の失敗時に rollback される。"""
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            missing_id = uuid.uuid4()
+            with pytest.raises(JobNotFoundError):
+                await update_progress(
+                    session,
+                    job_id=missing_id,
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=50,
+                )
+            assert session.in_transaction() is False
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_update_progress_keeps_caller_transaction() -> None:
+    """commit=False ではロック後の失敗でも呼び出し側のトランザクションを維持する。"""
+
+    async def scenario() -> None:
+        async with pg_session() as session:
+            missing_id = uuid.uuid4()
+            with pytest.raises(JobNotFoundError):
+                await update_progress(
+                    session,
+                    job_id=missing_id,
+                    expected_fence=0,
+                    lease_owner=WORKER,
+                    progress=50,
+                    commit=False,
+                )
+            assert session.in_transaction() is True
+            await session.rollback()
+            assert session.in_transaction() is False
 
     run_pg(scenario)
