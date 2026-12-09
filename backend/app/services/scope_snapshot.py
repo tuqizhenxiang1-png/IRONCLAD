@@ -93,8 +93,23 @@ class ScopeSnapshot(BaseModel):
     max_redirects: MaxRedirectsInt
     allowed_methods: Annotated[tuple[str, ...], Field(min_length=1)]
     limits: ScopeLimits
-    allow_localhost: StrictBool = False
-    allow_private: StrictBool = False
+    allow_localhost: StrictBool = Field(
+        default=False,
+        description=(
+            "ループバック（127.0.0.0/8, ::1）への到達を許可する。"
+            "フラグを有効にするだけでは許可されず、対象 IP が allowed_cidrs の"
+            "いずれかに該当する必要がある。既定は false。"
+        ),
+    )
+    allow_private: StrictBool = Field(
+        default=False,
+        description=(
+            "プライベートアドレス（10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,"
+            " fc00::/7）への到達を許可する。"
+            "フラグを有効にするだけでは許可されず、対象 IP が allowed_cidrs の"
+            "いずれかに該当する必要がある。既定は false。"
+        ),
+    )
 
     @field_validator("allowed_hosts", "excluded_hosts")
     @classmethod

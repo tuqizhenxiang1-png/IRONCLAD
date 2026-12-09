@@ -122,6 +122,31 @@ def test_post_jobs_allows_private_and_localhost_when_explicitly_enabled(
         assert resp.status_code == 201
 
 
+def test_post_jobs_rejects_private_when_flag_true_but_cidr_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """フラグだけでは許可されず、allowed_cidrs 該当が必要であることを API 境界で固定する。"""
+    with _client(monkeypatch, "10.0.0.5") as client:
+        response = client.post(
+            "/jobs",
+            json=_payload(allowed_cidrs=["192.168.0.0/16"], allow_private=True),
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_openapi_documents_allow_flags_with_false_default() -> None:
+    app = create_app(Settings(supabase_db_url=""))
+    schema = app.openapi()
+    properties = schema["components"]["schemas"]["ScopeSnapshot"]["properties"]
+
+    for name in ("allow_localhost", "allow_private"):
+        prop = properties[name]
+        assert prop["default"] is False
+        assert "allowed_cidrs" in prop["description"]
+
+
 @pytest.mark.parametrize(
     "override",
     [

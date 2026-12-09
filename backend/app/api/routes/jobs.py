@@ -74,6 +74,16 @@ class JobCreatedResponse(BaseModel):
     "/jobs",
     status_code=status.HTTP_201_CREATED,
     response_model=JobCreatedResponse,
+    description=(
+        "診断ジョブを作成する。\n\n"
+        "スコープは scope で明示する。localhost またはプライベート IP を診断するには、"
+        "scope.allow_localhost / scope.allow_private を true にする必要がある（既定 false）。"
+        "ただしフラグを有効にするだけでは許可されず、対象 IP が scope.allowed_cidrs の"
+        "いずれかに該当していることも必要。メタデータ IP・link-local・予約帯は"
+        "フラグに関係なく拒否される。\n\n"
+        "受付時に start_gate が URL 正規化・スコープ検証・解決後 IP の検証を行い、"
+        "違反は 422、名前解決失敗は 502 を返す。"
+    ),
 )
 async def create_scan_job(
     payload: JobCreateRequest,
