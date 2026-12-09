@@ -5,8 +5,9 @@
 
 ## 1. 方針
 
-組織境界は RLS に一本化する。`app_web` は自組織のみ、`app_worker` は全件、`app_readonly` は
-新規テーブルでは**未付与**（利用先と資格情報保持者が未確認のため保留）。DELETE は全テーブル不付与。
+組織境界は RLS に一本化する。`app_web` は自組織のみ、`app_worker` は付与済みテーブルについて
+行の絞り込みなし、`app_readonly` は新規テーブルでは**未付与**（利用先と資格情報保持者が
+未確認のため保留）。DELETE は全テーブル不付与。
 
 `execution_steps` の `app_worker` は**列単位** `UPDATE (state)` のみ。テーブル単位 UPDATE は与えない。
 
