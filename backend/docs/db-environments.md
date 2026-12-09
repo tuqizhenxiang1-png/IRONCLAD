@@ -317,6 +317,7 @@ DB を触る前に必ず行う。1 つでも期待と違えば中断する。
 | 取得日時 | ファイル | サイズ (bytes) | SHA-256 | 取得者 |
 |---|---|---|---|---|
 | 2026-12-07 23:26 | `ironclad-dev-20261207-232605.dump` | 23,436 | `F48B4E2AAA075CE68EFF809BE2B5383D442AE7CDED02C61B67CD0015DEFFFA94` | ローカル |
+| 2026-12-09 16:47 | `ironclad-dev-20261209-164718.dump` | 26,907 | `2DC44C00867FEC45E4829228598E633D444323E46F91840E624C9150C809DA90` | ローカル |
 
 ### 8.2 リストア訓練
 
@@ -355,6 +356,8 @@ DB を触る前に必ず行う。1 つでも期待と違えば中断する。
 | `app_worker` の `DELETE` 権限 | 確認済み（migration `o8e2c5f9b4d7` で付与。他ロールは不可） |
 | `queued` 滞留の回収経路なし | 確認済み |
 | Render サービス | 未構築 |
+| `pg_default_acl` 24 行（`anon` / `authenticated` / `service_role` 向け）のロール別内訳 | 未確認 |
+| `service_role` の `BYPASSRLS` 属性 | 未確認 |
 | Supabase Free の自動停止 | 一般的な挙動として認識。実測は未確認 |
 | `db_target.py` の `source` が `.env` と既定を区別しない | 確認済み（§4 手順 3） |
 

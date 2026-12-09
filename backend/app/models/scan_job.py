@@ -92,6 +92,10 @@ class ScanEventType(StrEnum):
     LEASE_INVALIDATED = "lease_invalidated"
     HOST_QUARANTINED = "host_quarantined"
     HOST_QUARANTINE_RELEASED = "host_quarantine_released"
+    GATE_REJECTED = "gate_rejected"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_DECIDED = "approval_decided"
+    CIRCUIT_BREAKER_TRIPPED = "circuit_breaker_tripped"
 
 
 class ScanJobActor(StrEnum):
@@ -193,6 +197,15 @@ class ScanJob(Base):
     error_code: Mapped[str | None] = mapped_column(ERROR_CODE_ENUM, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
+    assessment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "assessments.id",
+            ondelete="RESTRICT",
+            name="fk_scan_jobs_assessment_id_assessments",
+        ),
+        nullable=True,
+    )
     scope: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     scope_version: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, server_default=text("1")
@@ -323,7 +336,9 @@ class ScanJobEvent(Base):
             "'validation_failed','scan_started','progress_updated','stage_changed',"
             "'cancellation_requested','scan_cancelled','scan_completed','scan_partial',"
             "'scan_failed','lease_acquired','lease_renewed','lease_expired',"
-            "'lease_invalidated','host_quarantined','host_quarantine_released')",
+            "'lease_invalidated','host_quarantined','host_quarantine_released',"
+            "'gate_rejected','approval_requested','approval_decided',"
+            "'circuit_breaker_tripped')",
             name="scan_event_type",
         ),
         CheckConstraint(
