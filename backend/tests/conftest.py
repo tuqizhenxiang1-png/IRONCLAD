@@ -51,6 +51,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
+from app.models.evidence import Evidence
+from app.models.execution_step import ExecutionStep
+from app.models.finding_evidence import FindingEvidence
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
 
@@ -82,9 +85,18 @@ async def pg_session() -> AsyncIterator[AsyncSession]:
 
 
 async def purge_host(session: AsyncSession, host: str) -> None:
-    """対象ホストの Job と、それを参照する Quarantine を削除する。
+    """対象ホストの Job と、それを参照する行を削除する。
 
-    ScanHostQuarantine.job_id は ON DELETE RESTRICT のため、参照元を先に消す。
+    参照元はすべて ON DELETE RESTRICT のため、依存の深い側から消す。順序:
+    scan_job_events -> scan_host_quarantines -> finding_evidences -> evidences
+    -> execution_steps -> scan_jobs。
+
+    findings は purge 対象外。対象外の finding が対象 evidence を参照していても
+    finding_evidences の行だけを消し、finding 本体と reference_ids は残す
+    （evidence 行自体が消えるため紐付けは保持できない）。reference_ids に
+    残る ID は参照切れになる。Confirmed の再評価と本番 purge での扱いは
+    後続フェーズの課題とする。
+
     削除対象は先に確定させ、再評価しない。
     """
     job_ids = (
@@ -102,6 +114,23 @@ async def purge_host(session: AsyncSession, host: str) -> None:
         )
     ).scalars().all()
 
+    step_ids = (
+        await session.execute(
+            select(ExecutionStep.id).where(ExecutionStep.scan_job_id.in_(job_ids))
+        )
+    ).scalars().all()
+
+    evidence_ids = (
+        await session.execute(
+            select(Evidence.id).where(
+                or_(
+                    Evidence.scan_job_id.in_(job_ids),
+                    Evidence.execution_step_id.in_(step_ids),
+                )
+            )
+        )
+    ).scalars().all()
+
     if job_ids:
         await session.execute(
             delete(ScanJobEvent).where(ScanJobEvent.job_id.in_(job_ids))
@@ -111,6 +140,17 @@ async def purge_host(session: AsyncSession, host: str) -> None:
             delete(ScanHostQuarantine).where(
                 ScanHostQuarantine.target_host.in_(quarantine_hosts)
             )
+        )
+    if evidence_ids:
+        await session.execute(
+            delete(FindingEvidence).where(
+                FindingEvidence.evidence_id.in_(evidence_ids)
+            )
+        )
+        await session.execute(delete(Evidence).where(Evidence.id.in_(evidence_ids)))
+    if step_ids:
+        await session.execute(
+            delete(ExecutionStep).where(ExecutionStep.id.in_(step_ids))
         )
     if job_ids:
         await session.execute(delete(ScanJob).where(ScanJob.id.in_(job_ids)))
