@@ -1,0 +1,9 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      IRONCLAD_ENVIRONMENT: local
+      IRONCLAD_DOCS_ENABLED: "true"
+    restart: "no"
