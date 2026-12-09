@@ -358,6 +358,7 @@ DB を触る前に必ず行う。1 つでも期待と違えば中断する。
 | Render サービス | 未構築 |
 | `pg_default_acl` 24 行（`anon` / `authenticated` / `service_role` 向け）のロール別内訳 | 未確認 |
 | `service_role` の `BYPASSRLS` 属性 | 未確認 |
+| Phase 1 の RLS・権限の棚卸し | 確認済み（`docs/nyu-phase1-rls.md`） |
 | Supabase Free の自動停止 | 一般的な挙動として認識。実測は未確認 |
 | `db_target.py` の `source` が `.env` と既定を区別しない | 確認済み（§4 手順 3） |
 
