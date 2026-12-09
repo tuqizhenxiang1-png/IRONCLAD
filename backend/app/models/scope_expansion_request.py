@@ -102,7 +102,8 @@ class ScopeExpansionRequest(Base):
             name="state",
         ),
         CheckConstraint(
-            "(state = 'pending') = (decided_by IS NULL AND decided_at IS NULL)",
+            "(state = 'pending' AND decided_by IS NULL AND decided_at IS NULL) "
+            "OR (state <> 'pending' AND decided_by IS NOT NULL AND decided_at IS NOT NULL)",
             name="decided_pair",
         ),
         Index(

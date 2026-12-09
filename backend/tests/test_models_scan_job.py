@@ -64,6 +64,7 @@ def test_scan_jobs_columns() -> None:
         "current_stage", "request_id", "error_code", "error_message", "scope",
         "scope_version", "fence", "lease_owner", "lease_expires_at", "row_version",
         "created_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",
+        "assessment_id",
     }
     assert set(_table(ScanJob).c.keys()) == expected
 
@@ -107,6 +108,16 @@ def test_foreign_keys_use_restrict(table: object, column: str) -> None:
     assert len(foreign_keys) == 1
     assert foreign_keys[0].ondelete == "RESTRICT"
     assert foreign_keys[0].target_fullname == "scan_jobs.id"
+
+
+def test_assessment_id_is_restrict_foreign_key() -> None:
+    column = _table(ScanJob).c["assessment_id"]
+    foreign_keys = list(column.foreign_keys)
+
+    assert column.nullable is True
+    assert len(foreign_keys) == 1
+    assert foreign_keys[0].ondelete == "RESTRICT"
+    assert foreign_keys[0].target_fullname == "assessments.id"
 
 
 # --- CHECK ---
@@ -180,6 +191,8 @@ def test_event_type_values() -> None:
     for value in (
         "job_created", "cancellation_requested", "scan_completed",
         "lease_acquired", "lease_invalidated", "host_quarantine_released",
+        "gate_rejected", "approval_requested", "approval_decided",
+        "circuit_breaker_tripped",
     ):
         assert f"'{value}'" in sql
 

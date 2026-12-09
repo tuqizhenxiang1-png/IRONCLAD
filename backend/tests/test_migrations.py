@@ -27,7 +27,7 @@ from app.models.base import Base
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 INITIAL_REVISION = "4f3c1a9b7d2e"
-HEAD_REVISION = "q1a4e7b2d9f3"
+HEAD_REVISION = "r1c7d0e4f8a2"
 
 _RAW_URL = (
     "postgresql://postgres.ref:s3cretpw@db.example.supabase.co:5432/postgres?sslmode=require"
@@ -156,9 +156,26 @@ def test_script_template_has_upgrade_and_downgrade() -> None:
 # --- revisions ---
 
 
-def test_head_is_the_scan_job_revision() -> None:
+def test_head_is_the_phase1_revision() -> None:
     script = ScriptDirectory.from_config(_config())
     assert script.get_heads() == [HEAD_REVISION]
+
+
+def test_revision_chain_reaches_initial() -> None:
+    script = ScriptDirectory.from_config(_config())
+
+    revision = script.get_revision(HEAD_REVISION)
+    assert revision is not None
+    assert revision.down_revision == "q1a4e7b2d9f3"
+
+    seen: list[str] = []
+    current = revision
+    while current is not None:
+        seen.append(current.revision)
+        if current.down_revision is None:
+            break
+        current = script.get_revision(current.down_revision)
+    assert seen[-1] == INITIAL_REVISION
 
 
 def test_initial_revision_is_still_the_base() -> None:
