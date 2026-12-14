@@ -139,6 +139,7 @@ def _install_store(
         lease_owner: str | None = None,
         progress: int | None = None,
         error_code: str | None = None,
+        error_message: str | None = None,
         metadata: dict[str, Any] | None = None,
         planned_url_count: int | None = None,
         processed_url_count: int | None = None,

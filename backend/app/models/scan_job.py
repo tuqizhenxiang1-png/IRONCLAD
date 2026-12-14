@@ -212,6 +212,9 @@ class ScanJob(Base):
     )
 
     fence: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    step_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(
@@ -237,6 +240,7 @@ class ScanJob(Base):
         ),
         CheckConstraint("progress BETWEEN 0 AND 100", name="progress_range"),
         CheckConstraint("fence >= 0", name="fence_non_negative"),
+        CheckConstraint("step_count >= 0", name="step_count"),
         CheckConstraint(
             "processed_url_count <= planned_url_count",
             name="processed_within_planned",

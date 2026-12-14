@@ -13,6 +13,7 @@ from typing import Any, Callable, Final
 from app.models.scan_host_quarantine import QuarantineReason
 from app.models.scan_job import ScanErrorCode, ScanJobActor
 from app.services.errors import InvalidEventMetadataError
+from app.services.scope_enforcement import Reason
 from app.services.target_normalizer import normalize_host
 
 MAX_METADATA_BYTES: Final[int] = 512
@@ -45,6 +46,9 @@ ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 ERROR_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
 QUARANTINE_REASONS: Final[frozenset[str]] = frozenset(m.value for m in QuarantineReason)
 ACTORS: Final[frozenset[str]] = frozenset(m.value for m in ScanJobActor)
+GATE_REJECTION_REASONS: Final[frozenset[str]] = frozenset(
+    m.value for m in Reason if m is not Reason.OK
+)
 
 _WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
@@ -147,6 +151,10 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
         "release_reason": _short_string,
         "operator_id": _short_string,
         "released_at": _short_string,
+    },
+    "gate_rejected": {
+        "tool_id": _short_string,
+        "reason": _enum(GATE_REJECTION_REASONS),
     },
 }
 

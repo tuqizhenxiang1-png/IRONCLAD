@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
+from app.execution import dispatcher
 from app.models.scan_job import ScanErrorCode, ScanJob
 from app.services import http_scan
 from app.services.errors import (
@@ -97,13 +98,13 @@ class Worker:
         engine: AsyncEngine,
         *,
         worker_id: str,
-        scanner: Scanner = http_scan.scan,
+        scanner: Scanner | None = None,
         resolver: Resolver = resolve_addresses,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
     ) -> None:
         self._engine = engine
         self._worker_id = worker_id
-        self._scanner = scanner
+        self._scanner = scanner or dispatcher.Dispatcher(engine).run
         self._resolver = resolver
         self._heartbeat_seconds = heartbeat_seconds
 
@@ -342,7 +343,11 @@ class Worker:
             )
 
     async def _fail_safely(
-        self, job_id: uuid.UUID, fence: int, code: str = "SCANNER_ERROR"
+        self,
+        job_id: uuid.UUID,
+        fence: int,
+        code: str = "SCANNER_ERROR",
+        error_message: str | None = None,
     ) -> None:
         """失敗させる。`unreached` は「到達を確認できなかった数」で、実際の到達数ではない。"""
         async with AsyncSession(self._engine) as session:
@@ -367,6 +372,7 @@ class Worker:
                     processed_url_count=1,
                     unreached_url_count=1,
                     error_code=code,
+                    error_message=error_message[:500] if error_message else None,
                     metadata={"error_code": code},
                     commit=False,
                 )
@@ -386,7 +392,7 @@ class Worker:
         except http_scan.ScanFailure as exc:
             code = exc.code if exc.code in _FAIL_CODES else "SCANNER_ERROR"
             logger.warning("scan_failed job=%s code=%s", job.id, code)
-            await self._fail_safely(job.id, job.fence, code)
+            await self._fail_safely(job.id, job.fence, code, str(exc))
             return True
         except Exception:
             logger.exception("job_failed job=%s", job.id)
