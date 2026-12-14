@@ -92,6 +92,7 @@ class ScopeSnapshot(BaseModel):
     allow_redirects: StrictBool
     max_redirects: MaxRedirectsInt
     allowed_methods: Annotated[tuple[str, ...], Field(min_length=1)]
+    allowed_operations: tuple[str, ...] = ()
     limits: ScopeLimits
     allow_localhost: StrictBool = Field(
         default=False,
