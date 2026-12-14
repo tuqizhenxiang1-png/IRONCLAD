@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Final
 
 from sqlalchemy import text
@@ -23,6 +24,10 @@ _LOCK_TIMEOUT_SQLSTATE: Final[str] = "55P03"
 _LOCK_SQL: Final[str] = (
     "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0)) "
     "FROM (SELECT set_config('lock_timeout', :timeout, true)) AS _cfg"
+)
+_JOB_LOCK_SQL: Final[str] = (
+    "SELECT j.id FROM scan_jobs j, (SELECT set_config('lock_timeout', :timeout, true)) cfg "
+    "WHERE j.id = :job_id FOR UPDATE"
 )
 
 
@@ -49,4 +54,19 @@ async def acquire_host_lock(
         sqlstate = getattr(exc.orig, "sqlstate", None) or ""
         if _LOCK_TIMEOUT_SQLSTATE in str(sqlstate) or _LOCK_TIMEOUT_SQLSTATE in str(exc):
             raise HostLockTimeoutError(f"lock timeout: {target_host}") from exc
+        raise
+
+
+async def acquire_job_lock(
+    session: AsyncSession, job_id: uuid.UUID, *, timeout: str = DEFAULT_LOCK_TIMEOUT
+) -> None:
+    """ジョブ行の排他ロックを取得する。"""
+    try:
+        await session.execute(
+            text(_JOB_LOCK_SQL), {"job_id": job_id, "timeout": timeout}
+        )
+    except DBAPIError as exc:
+        sqlstate = getattr(exc.orig, "sqlstate", None) or ""
+        if _LOCK_TIMEOUT_SQLSTATE in str(sqlstate) or _LOCK_TIMEOUT_SQLSTATE in str(exc):
+            raise HostLockTimeoutError(f"job lock timeout: {job_id}") from exc
         raise

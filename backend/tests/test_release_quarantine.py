@@ -215,12 +215,12 @@ def test_event_failure_rolls_back_release() -> None:
             async with pg_session() as owner:
                 host, _ = await _quarantined(owner)
 
-            def boom(**_: object) -> None:
+            async def boom(*_: object, **__: object) -> None:
                 raise RuntimeError("event failed")
 
             async with role_session("app_worker") as worker:
-                original = quarantine_module.ScanJobEvent
-                quarantine_module.ScanJobEvent = boom  # type: ignore[assignment]
+                original = quarantine_module.append_event
+                quarantine_module.append_event = boom  # type: ignore[assignment]
                 try:
                     with pytest.raises(RuntimeError):
                         await release_host(
@@ -230,7 +230,7 @@ def test_event_failure_rolls_back_release() -> None:
                             operator_id="ops-1",
                         )
                 finally:
-                    quarantine_module.ScanJobEvent = original  # type: ignore[assignment]
+                    quarantine_module.append_event = original  # type: ignore[assignment]
 
             async with pg_session() as owner:
                 assert (

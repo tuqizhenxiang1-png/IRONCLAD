@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.models.scan_job import ScanJob
+from app.services import scan_job_service
 from app.services.errors import InvalidTransitionError
 from app.services.scan_job_service import transition_job
 
@@ -49,6 +50,14 @@ class _RecordingSession:
 
     async def refresh(self, obj: Any) -> None:
         return None
+
+
+@pytest.fixture(autouse=True)
+def _stub_append_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _noop_append(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(scan_job_service, "append_event", _noop_append)
 
 
 def _run_transition(**kwargs: Any) -> _RecordingSession:

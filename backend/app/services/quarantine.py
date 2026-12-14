@@ -16,10 +16,10 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import ScanHostQuarantine
-from app.models.scan_job import ScanJob, ScanJobEvent
+from app.models.scan_job import ScanJob
 from app.services.errors import HostNotQuarantinedError, InvalidReleaseInputError
-from app.services.event_metadata import validate_metadata
-from app.services.host_lock import acquire_host_lock
+from app.services.event_service import append_event
+from app.services.host_lock import acquire_host_lock, acquire_job_lock
 from app.services.scan_job_service import _resolve_commit
 from app.services.target_normalizer import normalize_host
 
@@ -143,14 +143,29 @@ async def release_host(
 
     owns = _resolve_commit(session, commit)
     try:
-        # 最初の DB 操作。lock_timeout 設定とロック取得を 1 文で行う。
+        # まず隔離対象 job_id を特定し、job ロック -> host ロックの順で取得する（A14）。
+        pre = (
+            await session.execute(
+                select(ScanHostQuarantine.job_id).where(
+                    ScanHostQuarantine.target_host == host
+                )
+            )
+        ).first()
+        if pre is None:
+            raise HostNotQuarantinedError(host)
+        job_id = pre[0]
+
+        await acquire_job_lock(session, job_id)
         await acquire_host_lock(session, host)
 
         row = (
             await session.execute(
                 select(ScanHostQuarantine.job_id, ScanJob.fence)
                 .join(ScanJob, ScanJob.id == ScanHostQuarantine.job_id)
-                .where(ScanHostQuarantine.target_host == host)
+                .where(
+                    ScanHostQuarantine.target_host == host,
+                    ScanHostQuarantine.job_id == job_id,
+                )
             )
         ).first()
         if row is None:
@@ -159,31 +174,30 @@ async def release_host(
 
         deleted = await session.execute(
             delete(ScanHostQuarantine)
-            .where(ScanHostQuarantine.target_host == host)
+            .where(
+                ScanHostQuarantine.target_host == host,
+                ScanHostQuarantine.job_id == job_id,
+            )
             .execution_options(synchronize_session=False)
         )
         if deleted.rowcount != 1:
             raise HostNotQuarantinedError(host)
 
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="host_quarantine_released",
-                from_status=None,
-                to_status=None,
-                actor="operator",
-                fence=fence,
-                request_id=None,
-                event_metadata=validate_metadata(
-                    "host_quarantine_released",
-                    {
-                        "target_host": host,
-                        "release_reason": reason,
-                        "operator_id": operator,
-                        "released_at": datetime.now(UTC).isoformat(),
-                    },
-                ),
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="host_quarantine_released",
+            from_status=None,
+            to_status=None,
+            actor="operator",
+            fence=fence,
+            request_id=None,
+            metadata={
+                "target_host": host,
+                "release_reason": reason,
+                "operator_id": operator,
+                "released_at": datetime.now(UTC).isoformat(),
+            },
         )
         await session.flush()
         if owns:

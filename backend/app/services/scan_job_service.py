@@ -27,7 +27,6 @@ from app.models.scan_job import (
     ScanEventType,
     ScanJob,
     ScanJobActor,
-    ScanJobEvent,
 )
 from app.services.errors import (
     FenceMismatchError,
@@ -45,6 +44,7 @@ from app.services.errors import (
     TransactionBoundaryError,
 )
 from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
+from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
 from app.services.scope_snapshot import ScopeSnapshot
 from app.services.target_normalizer import normalize_host, normalize_target
@@ -269,24 +269,20 @@ async def create_job(
         session.add(job)
         await session.flush()
 
-        session.add(
-            ScanJobEvent(
-                job_id=job.id,
-                event_type="job_created",
-                from_status=None,
-                to_status="queued",
-                actor="system",
-                fence=0,
-                request_id=request_id,
-                event_metadata=validate_metadata(
-                    "job_created",
-                    {
-                        "target_host": target.target_host,
-                        "profile": profile,
-                        "scheme": target.scheme,
-                    },
-                ),
-            )
+        await append_event(
+            session,
+            job_id=job.id,
+            event_type="job_created",
+            from_status=None,
+            to_status="queued",
+            actor="system",
+            fence=0,
+            request_id=request_id,
+            metadata={
+                "target_host": target.target_host,
+                "profile": profile,
+                "scheme": target.scheme,
+            },
         )
         await session.flush()
 
@@ -480,17 +476,16 @@ async def transition_job(
                 progress,
             )
 
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type=resolved_event,
-                from_status=expected_status,
-                to_status=new_status,
-                actor=actor,
-                fence=expected_fence,
-                request_id=request_id,
-                event_metadata=event_metadata,
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type=resolved_event,
+            from_status=expected_status,
+            to_status=new_status,
+            actor=actor,
+            fence=expected_fence,
+            request_id=request_id,
+            metadata=event_metadata,
         )
         await session.flush()
         if owns:
@@ -583,17 +578,16 @@ async def update_progress(
                 session, job_id, "running", expected_fence, lease_owner, True, progress
             )
 
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="progress_updated",
-                from_status=None,
-                to_status=None,
-                actor="worker",
-                fence=expected_fence,
-                request_id=request_id,
-                event_metadata=event_metadata,
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="progress_updated",
+            from_status=None,
+            to_status=None,
+            actor="worker",
+            fence=expected_fence,
+            request_id=request_id,
+            metadata=event_metadata,
         )
         await session.flush()
         if owns:
@@ -813,31 +807,25 @@ async def claim_next_job(
 
         new_fence = claimed[0]
 
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="lease_acquired",
-                from_status="queued",
-                to_status="validating",
-                actor="worker",
-                fence=new_fence,
-                event_metadata=validate_metadata(
-                    "lease_acquired", {"worker": worker, "fence": new_fence}
-                ),
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="lease_acquired",
+            from_status="queued",
+            to_status="validating",
+            actor="worker",
+            fence=new_fence,
+            metadata={"worker": worker, "fence": new_fence},
         )
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="validation_started",
-                from_status="validating",
-                to_status="validating",
-                actor="worker",
-                fence=new_fence,
-                event_metadata=validate_metadata(
-                    "validation_started", {"target_host": job_host}
-                ),
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="validation_started",
+            from_status="validating",
+            to_status="validating",
+            actor="worker",
+            fence=new_fence,
+            metadata={"target_host": job_host},
         )
         await session.flush()
 
@@ -891,17 +879,16 @@ async def renew_lease(
         if result.rowcount == 0:
             await _diagnose_renew(session, job_id, expected_fence, worker)
 
-        session.add(
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="lease_renewed",
-                from_status=None,
-                to_status=None,
-                actor="worker",
-                fence=expected_fence,
-                request_id=None,
-                event_metadata=event_metadata,
-            )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="lease_renewed",
+            from_status=None,
+            to_status=None,
+            actor="worker",
+            fence=expected_fence,
+            request_id=None,
+            metadata=event_metadata,
         )
         await session.flush()
         if owns:

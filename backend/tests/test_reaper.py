@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 
 from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
 from app.models.scan_job import ScanErrorCode, ScanJob, ScanJobEvent
-from app.services import reaper, scan_job_service
+from app.services import event_service, reaper, scan_job_service
 from app.services.errors import (
     HostLockTimeoutError,
     InvalidEventMetadataError,
@@ -442,7 +442,7 @@ def test_reap_metadata_validation_failure_rolls_back_all(
                 job_id = job.id
                 await setup.commit()
 
-            monkeypatch.setattr(reaper, "validate_metadata", boom)
+            monkeypatch.setattr(event_service, "validate_metadata", boom)
             async with pg_session() as session:
                 with pytest.raises(InvalidEventMetadataError):
                     await reap_expired_job(session, target_host=host)

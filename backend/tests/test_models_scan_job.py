@@ -64,7 +64,7 @@ def test_scan_jobs_columns() -> None:
         "current_stage", "request_id", "error_code", "error_message", "scope",
         "scope_version", "fence", "lease_owner", "lease_expires_at", "row_version",
         "created_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",
-        "assessment_id", "step_count",
+        "assessment_id", "step_count", "chain_head_hash", "chain_length",
     }
     assert set(_table(ScanJob).c.keys()) == expected
 
@@ -79,6 +79,7 @@ def test_scan_job_event_columns() -> None:
     expected = {
         "id", "job_id", "event_type", "from_status", "to_status", "actor",
         "fence", "request_id", "metadata", "occurred_at",
+        "event_seq", "prev_hash", "hash",
     }
     assert set(_table(ScanJobEvent).c.keys()) == expected
 
@@ -130,6 +131,7 @@ def test_scan_jobs_checks() -> None:
         "ck_scan_jobs_progress_range",
         "ck_scan_jobs_fence_non_negative",
         "ck_scan_jobs_step_count",
+        "ck_scan_jobs_chain_length",
         "ck_scan_jobs_scanner_type",
         "ck_scan_jobs_scan_profile",
         "ck_scan_jobs_error_code_length",

@@ -9,8 +9,8 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.execution.adapters import http_adapter
-from app.models.scan_job import ScanJob, ScanJobEvent
-from app.services.event_metadata import validate_metadata
+from app.models.scan_job import ScanJob
+from app.services.event_service import append_event
 from app.services.http_scan import ScanFailure
 from app.services.registry import get_tool
 from app.services.scope_enforcement import Verdict, evaluate
@@ -105,19 +105,15 @@ class Dispatcher:
         return await self._adapter(job, scope, update, cancel)
 
     async def _record(self, session: AsyncSession, job: Any, decision: Any) -> None:
-        session.add(
-            ScanJobEvent(
-                job_id=job.id,
-                event_type="gate_rejected",
-                from_status=None,
-                to_status=None,
-                actor="system",
-                fence=job.fence,
-                event_metadata=validate_metadata(
-                    "gate_rejected",
-                    {"tool_id": TOOL_ID, "reason": decision.reason.value},
-                ),
-            )
+        await append_event(
+            session,
+            job_id=job.id,
+            event_type="gate_rejected",
+            from_status=None,
+            to_status=None,
+            actor="system",
+            fence=job.fence,
+            metadata={"tool_id": TOOL_ID, "reason": decision.reason.value},
         )
 
 

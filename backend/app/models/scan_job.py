@@ -15,6 +15,7 @@ from typing import Any, Final
 
 from sqlalchemy import (
     BigInteger,
+    CHAR,
     CheckConstraint,
     DateTime,
     Enum,
@@ -215,6 +216,10 @@ class ScanJob(Base):
     step_count: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
     )
+    chain_head_hash: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    chain_length: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
     lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(
@@ -241,6 +246,7 @@ class ScanJob(Base):
         CheckConstraint("progress BETWEEN 0 AND 100", name="progress_range"),
         CheckConstraint("fence >= 0", name="fence_non_negative"),
         CheckConstraint("step_count >= 0", name="step_count"),
+        CheckConstraint("chain_length >= 0", name="chain_length"),
         CheckConstraint(
             "processed_url_count <= planned_url_count",
             name="processed_within_planned",
@@ -332,6 +338,9 @@ class ScanJobEvent(Base):
     occurred_at: Mapped[Any] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    event_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    prev_hash: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    hash: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_scan_job_events"),
@@ -355,6 +364,13 @@ class ScanJobEvent(Base):
         CheckConstraint("fence >= 0", name="fence_non_negative"),
         CheckConstraint("char_length(request_id) <= 128", name="request_id_length"),
         CheckConstraint("jsonb_typeof(metadata) = 'object'", name="metadata_is_object"),
+        CheckConstraint(
+            "(event_seq IS NULL AND prev_hash IS NULL AND hash IS NULL) "
+            "OR (event_seq IS NOT NULL AND prev_hash IS NOT NULL "
+            "AND hash IS NOT NULL AND event_seq > 0)",
+            name="chain",
+        ),
         Index("ix_scan_job_events_job_time", "job_id", desc("occurred_at")),
         Index("ix_scan_job_events_occurred", "occurred_at"),
+        Index("uq_scan_job_events_job_seq", "job_id", "event_seq", unique=True),
     )

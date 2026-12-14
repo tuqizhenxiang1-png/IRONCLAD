@@ -12,7 +12,7 @@ from sqlalchemy import select, text
 
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
-from app.services import scan_job_service
+from app.services import event_service, scan_job_service
 from app.services.errors import (
     FenceMismatchError,
     HostLockTimeoutError,
@@ -1479,7 +1479,7 @@ def test_claim_update_zero_rows_leaves_job_untouched(
 def test_claim_event_failure_rolls_back_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    real = scan_job_service.validate_metadata
+    real = event_service.validate_metadata
 
     def boom(event_type: str, metadata: Any) -> Any:
         if event_type == "lease_acquired":
@@ -1492,7 +1492,7 @@ def test_claim_event_failure_rolls_back_lease(
             await session.commit()
             job_id = job.id
             job_host = job.target_host
-            monkeypatch.setattr(scan_job_service, "validate_metadata", boom)
+            monkeypatch.setattr(event_service, "validate_metadata", boom)
 
             with pytest.raises(InvalidEventMetadataError):
                 await claim_next_job(

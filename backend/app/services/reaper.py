@@ -15,9 +15,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
-from app.models.scan_job import ScanJob, ScanJobEvent
+from app.models.scan_job import ScanJob
 from app.services.errors import ScanJobServiceError
-from app.services.event_metadata import validate_metadata
+from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
 from app.services.scan_job_service import _DURATION_MS, _resolve_commit, transition_job
 from app.services.target_normalizer import normalize_host
@@ -127,50 +127,40 @@ async def reap_expired_job(
             )
         ).first() is not None
 
-        events = [
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="lease_expired",
-                from_status=old_status,
-                to_status="failed",
-                actor="system",
-                fence=old_fence,
-                request_id=None,
-                event_metadata=validate_metadata(
-                    "lease_expired", {"lease_owner": old_owner}
-                ),
-            ),
-            ScanJobEvent(
-                job_id=job_id,
-                event_type="scan_failed",
-                from_status=old_status,
-                to_status="failed",
-                actor="system",
-                fence=old_fence,
-                request_id=None,
-                event_metadata=validate_metadata(
-                    "scan_failed", {"error_code": reason}
-                ),
-            ),
-        ]
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="lease_expired",
+            from_status=old_status,
+            to_status="failed",
+            actor="system",
+            fence=old_fence,
+            request_id=None,
+            metadata={"lease_owner": old_owner},
+        )
+        await append_event(
+            session,
+            job_id=job_id,
+            event_type="scan_failed",
+            from_status=old_status,
+            to_status="failed",
+            actor="system",
+            fence=old_fence,
+            request_id=None,
+            metadata={"error_code": reason},
+        )
         if inserted:
-            events.append(
-                ScanJobEvent(
-                    job_id=job_id,
-                    event_type="host_quarantined",
-                    from_status=old_status,
-                    to_status=old_status,
-                    actor="system",
-                    fence=old_fence,
-                    request_id=None,
-                    event_metadata=validate_metadata(
-                        "host_quarantined",
-                        {"target_host": job_host, "reason": reason},
-                    ),
-                )
+            await append_event(
+                session,
+                job_id=job_id,
+                event_type="host_quarantined",
+                from_status=old_status,
+                to_status=old_status,
+                actor="system",
+                fence=old_fence,
+                request_id=None,
+                metadata={"target_host": job_host, "reason": reason},
             )
-
-        session.add_all(events)
         await session.flush()
         if owns:
             await session.commit()
