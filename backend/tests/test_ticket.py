@@ -71,9 +71,27 @@ def test_signature_tamper():
     a = make()
     token, _ = issue(**a)
     body, sig = token.split(".")
-    flipped = sig[:-1] + ("A" if sig[-1] != "A" else "B")
+    raw = bytearray(base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4)))
+    raw[0] ^= 0x01
+    flipped = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
     with pytest.raises(TicketSignatureError):
         verify(f"{body}.{flipped}", **a)
+
+
+def test_signature_tamper_when_sig_ends_with_A():
+    # 32B HMAC-SHA256 の 43 文字目末尾が 'A' の署名でも、データバイト反転で確実に失敗する。
+    for fence in range(1, 500):
+        a = make(fence=fence)
+        token, _ = issue(**a)
+        body, sig = token.split(".")
+        if sig.endswith("A"):
+            raw = bytearray(base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4)))
+            raw[0] ^= 0x01
+            flipped = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
+            with pytest.raises(TicketSignatureError):
+                verify(f"{body}.{flipped}", **a)
+            return
+    pytest.fail("did not find a signature ending with 'A' within 500 attempts")
 
 
 def test_malformed():
