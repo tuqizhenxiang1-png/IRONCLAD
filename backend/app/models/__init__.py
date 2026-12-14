@@ -19,6 +19,7 @@ from app.models.kb_record import KbRecord
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
 from app.models.scope_expansion_request import ScopeExpansionRequest
+from app.models.ticket_consumption import TicketConsumption
 from app.models.tool_registry import ToolRegistry
 
 __all__ = [
@@ -35,5 +36,6 @@ __all__ = [
     "ScanJob",
     "ScanJobEvent",
     "ScopeExpansionRequest",
+    "TicketConsumption",
     "ToolRegistry",
 ]

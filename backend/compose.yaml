@@ -1,9 +1,36 @@
 services:
   api:
     build: .
-    ports:
-      - "8000:8000"
     environment:
       IRONCLAD_ENVIRONMENT: local
       IRONCLAD_DOCS_ENABLED: "true"
+      NYU_TICKET_HMAC_KEY: "${NYU_TICKET_HMAC_KEY}"
     restart: "no"
+    networks:
+      - lab
+
+  juice-shop:
+    image: bkimminich/juice-shop:v20.5.0
+    restart: "no"
+    networks:
+      - lab
+
+  proxy:
+    image: nginx:1.31-alpine
+    depends_on:
+      - api
+      - juice-shop
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./lab/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      lab:
+        priority: 100
+      ingress:
+
+networks:
+  lab:
+    internal: true
+  ingress:

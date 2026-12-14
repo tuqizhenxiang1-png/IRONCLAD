@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import base64
 import uuid
 
 import pytest
 from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services import ticket
 from app.services.reaper import reap_expired_job
 from app.services.scan_job_service import create_job
 from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+
+TEST_TICKET_KEY = base64.b64encode(b"ironclad-test-ticket-key-0000000000").decode()
+
+
+@pytest.fixture(autouse=True)
+def _ticket_key(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv(ticket.ENV_KEY, TEST_TICKET_KEY)
+    ticket.load_key.cache_clear()
+    yield
+    ticket.load_key.cache_clear()
 class FakeDatabase:
     """`Database` の最小互換フェイク。"""
 
@@ -56,6 +68,7 @@ from app.models.execution_step import ExecutionStep
 from app.models.finding_evidence import FindingEvidence
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
+from app.models.ticket_consumption import TicketConsumption
 
 T = TypeVar("T")
 
@@ -88,8 +101,8 @@ async def purge_host(session: AsyncSession, host: str) -> None:
     """対象ホストの Job と、それを参照する行を削除する。
 
     参照元はすべて ON DELETE RESTRICT のため、依存の深い側から消す。順序:
-    scan_job_events -> scan_host_quarantines -> finding_evidences -> evidences
-    -> execution_steps -> scan_jobs。
+    scan_job_events -> ticket_consumptions -> scan_host_quarantines
+    -> finding_evidences -> evidences -> execution_steps -> scan_jobs。
 
     findings は purge 対象外。対象外の finding が対象 evidence を参照していても
     finding_evidences の行だけを消し、finding 本体と reference_ids は残す
@@ -134,6 +147,9 @@ async def purge_host(session: AsyncSession, host: str) -> None:
     if job_ids:
         await session.execute(
             delete(ScanJobEvent).where(ScanJobEvent.job_id.in_(job_ids))
+        )
+        await session.execute(
+            delete(TicketConsumption).where(TicketConsumption.job_id.in_(job_ids))
         )
     if quarantine_hosts:
         await session.execute(

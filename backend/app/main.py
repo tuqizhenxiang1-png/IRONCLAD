@@ -31,6 +31,7 @@ from app.core.request_id import (
     reset_request_id,
     sanitize_request_id,
 )
+from app.services import ticket
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,7 @@ class RequestIdMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
+    ticket.load_key()
     logger.info(
         "application_startup environment=%s version=%s",
         settings.environment,
