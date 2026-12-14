@@ -16,6 +16,7 @@ from app.execution import dispatcher as dispatcher_mod
 from app.execution.dispatcher import MAX_STEPS, Dispatcher
 from app.models.scan_job import ScanJob, ScanJobEvent
 from app.models.ticket_consumption import TicketConsumption
+from app.services import stop_control, stop_gate
 from app.services import ticket as ticket_mod
 from app.services.http_scan import ScanFailure, ScanOutcome
 from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
@@ -40,15 +41,22 @@ class CountingAdapter:
         )
 
 
-class _LatchStop:
-    """ゲート時は False、接続直前の再確認で True を返す停止イベント。"""
+def _healthy_gate() -> stop_gate.StopGate:
+    g = stop_gate.StopGate()
+    g.start()
+    g.set_blocked(False)
+    return g
 
-    def __init__(self) -> None:
-        self._checks = 0
 
-    def is_set(self) -> bool:
-        self._checks += 1
-        return self._checks >= 2
+async def _reset_control(session: AsyncSession, *, stopped: bool = False) -> None:
+    await session.execute(
+        text(
+            "UPDATE global_control "
+            "SET stopped = :s, stopped_at = NULL, stopped_by = NULL, heartbeat_at = now() "
+            "WHERE id = 1"
+        ),
+        {"s": stopped},
+    )
 
 
 def _scope(
@@ -89,11 +97,12 @@ def test_dispatcher_allows_and_increments_step() -> None:
         host = new_host()
         try:
             async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
                 job = await create_queued_job(session, host=host)
                 await session.commit()
 
             adapter = CountingAdapter()
-            d = Dispatcher(engine, adapter=adapter)
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
             outcome = await d.run(job, _scope(host), _noop_update, asyncio.Event())
 
             assert adapter.calls == 1
@@ -127,6 +136,8 @@ def test_dispatcher_allows_and_increments_step() -> None:
             assert len(rejections) == 0
         finally:
             async with AsyncSession(engine) as session:
+                await _reset_control(session, stopped=False)
+                await session.commit()
                 await purge_host(session, host)
             await engine.dispose()
 
@@ -153,6 +164,7 @@ def test_no_comms_on_rejection(
         host = new_host()
         try:
             async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=(case == "stopped_gate"))
                 job = await create_queued_job(session, host=host)
                 if case == "step":
                     await session.execute(
@@ -162,7 +174,7 @@ def test_no_comms_on_rejection(
                 await session.commit()
 
             scope = _scope(host)
-            stop_flag: Any = None
+            gate = _healthy_gate()
             expected_detail = ""
             expected_rejection_reason: str | None = None
 
@@ -177,13 +189,10 @@ def test_no_comms_on_rejection(
                 expected_detail = "gate:scope_violation"
                 expected_rejection_reason = "scope_violation"
             elif case == "stopped_gate":
-                ev = asyncio.Event()
-                ev.set()
-                stop_flag = ev
                 expected_detail = "gate:stopped"
                 expected_rejection_reason = "stopped"
             elif case == "stopped_pre_connect":
-                stop_flag = _LatchStop()
+                gate.set_blocked(True)
                 expected_detail = "gate:stopped"
             elif case == "replay":
                 token, claims = ticket_mod.issue(
@@ -211,7 +220,7 @@ def test_no_comms_on_rejection(
                 expected_detail = "gate:step_limit"
 
             adapter = CountingAdapter()
-            d = Dispatcher(engine, stop_flag=stop_flag, adapter=adapter)
+            d = Dispatcher(engine, gate=gate, adapter=adapter)
 
             with pytest.raises(ScanFailure) as exc_info:
                 await d.run(job, scope, _noop_update, asyncio.Event())
@@ -258,6 +267,8 @@ def test_no_comms_on_rejection(
                 assert len(consumptions) == 0
         finally:
             async with AsyncSession(engine) as session:
+                await _reset_control(session, stopped=False)
+                await session.commit()
                 await purge_host(session, host)
             await engine.dispose()
 

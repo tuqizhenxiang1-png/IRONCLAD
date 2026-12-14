@@ -15,6 +15,7 @@ from app.models.evidence import Evidence
 from app.models.execution_step import ExecutionStep
 from app.models.finding import Finding
 from app.models.finding_evidence import FindingEvidence
+from app.models.global_control import GlobalControl, GlobalControlEvent
 from app.models.kb_record import KbRecord
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
@@ -31,6 +32,8 @@ __all__ = [
     "ExecutionStep",
     "Finding",
     "FindingEvidence",
+    "GlobalControl",
+    "GlobalControlEvent",
     "KbRecord",
     "ScanHostQuarantine",
     "ScanJob",

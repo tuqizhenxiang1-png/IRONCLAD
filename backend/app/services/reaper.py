@@ -7,20 +7,25 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Final
 
 from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
 from app.models.scan_job import ScanJob
+from app.services import stop_control
 from app.services.errors import ScanJobServiceError
 from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
 from app.services.scan_job_service import _DURATION_MS, _resolve_commit, transition_job
 from app.services.target_normalizer import normalize_host
+
+logger = logging.getLogger(__name__)
 
 EXPIRABLE_STATUSES: Final[frozenset[str]] = frozenset(
     {"validating", "running", "cancelling"}
@@ -187,6 +192,12 @@ async def fail_stale_queued(
     for _ in range(limit):
         job_id: uuid.UUID | None = None
         try:
+            snapshot = await stop_control.read_control(session)
+            if stop_control.is_blocked(snapshot):
+                await session.rollback()
+                logger.info("reaper.stop_blocked processed=%d", failed)
+                break
+
             conditions = [
                 ScanJob.status == "queued",
                 ScanJob.lease_owner.is_(None),
@@ -245,10 +256,17 @@ async def fail_stale_queued(
             )
             await session.commit()
             failed += 1
+        except DBAPIError as exc:
+            await session.rollback()
+            logger.warning(
+                "reaper.db_error processed=%d error=%s", failed, type(exc).__name__
+            )
+            break
         except ScanJobServiceError:
             await session.rollback()
             if job_id is not None:
                 skipped_ids.add(job_id)
+            continue
         except BaseException:
             await session.rollback()
             raise

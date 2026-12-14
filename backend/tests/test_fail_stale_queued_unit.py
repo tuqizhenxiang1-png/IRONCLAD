@@ -9,13 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from app.services import reaper
+from app.services import reaper, stop_control
 from app.services.errors import HostLockTimeoutError
+
+
+@pytest.fixture(autouse=True)
+def _control_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _fake_read(session: Any, *, for_update: bool = False) -> stop_control.ControlSnapshot:
+        return stop_control.ControlSnapshot(stopped=False, heartbeat_at=datetime.now(UTC))
+
+    monkeypatch.setattr(stop_control, "read_control", _fake_read)
 
 
 class _FakeResult:

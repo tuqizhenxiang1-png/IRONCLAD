@@ -29,7 +29,7 @@ from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.execution import dispatcher
 from app.models.scan_job import ScanErrorCode, ScanJob
-from app.services import http_scan
+from app.services import http_scan, stop_control, stop_gate
 from app.services.errors import (
     FenceMismatchError,
     InvalidTransitionError,
@@ -104,9 +104,45 @@ class Worker:
     ) -> None:
         self._engine = engine
         self._worker_id = worker_id
-        self._scanner = scanner or dispatcher.Dispatcher(engine).run
+        self._gate = stop_gate.StopGate()
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._scanner = scanner or dispatcher.Dispatcher(
+            engine, gate=self._gate
+        ).run
         self._resolver = resolver
         self._heartbeat_seconds = heartbeat_seconds
+
+    def start_heartbeat(self) -> None:
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            return
+        self._gate.start()
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        self._heartbeat_task.add_done_callback(lambda _t: self._gate.mark_dead())
+
+    async def stop_heartbeat(self) -> None:
+        task = self._heartbeat_task
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        self._heartbeat_task = None
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while True:
+                try:
+                    async with AsyncSession(self._engine) as session:
+                        await stop_control.heartbeat(session)
+                        await session.commit()
+                        snapshot = await stop_control.read_control(session)
+                    self._gate.set_blocked(stop_control.is_blocked(snapshot))
+                except Exception:
+                    self._gate.set_blocked(True)
+                self._gate.mark_cycle()
+                await asyncio.sleep(stop_control.HEARTBEAT_INTERVAL_SECONDS)
+        finally:
+            self._gate.mark_dead()
 
     async def _transition(
         self,
@@ -400,18 +436,22 @@ class Worker:
         return True
 
     async def run_forever(self, stop: asyncio.Event) -> None:
+        self.start_heartbeat()
         delay = IDLE_SLEEP_SECONDS
-        while not stop.is_set():
-            try:
-                worked = await self.run_once()
-            except Exception:
-                logger.exception("claim_loop_error")
-                worked = False
-            if worked:
-                delay = IDLE_SLEEP_SECONDS
-                continue
-            await _sleep_or_stop(stop, delay)
-            delay = min(IDLE_SLEEP_MAX_SECONDS, delay * 2)
+        try:
+            while not stop.is_set():
+                try:
+                    worked = await self.run_once()
+                except Exception:
+                    logger.exception("claim_loop_error")
+                    worked = False
+                if worked:
+                    delay = IDLE_SLEEP_SECONDS
+                    continue
+                await _sleep_or_stop(stop, delay)
+                delay = min(IDLE_SLEEP_MAX_SECONDS, delay * 2)
+        finally:
+            await self.stop_heartbeat()
 
 
 async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:

@@ -22,6 +22,16 @@ async def _backdate(session, job_id, seconds: int) -> None:
     await session.flush()
 
 
+async def _ensure_control_active(session) -> None:
+    await session.execute(
+        text(
+            "UPDATE global_control "
+            "SET stopped = false, stopped_at = NULL, stopped_by = NULL, heartbeat_at = now() "
+            "WHERE id = 1"
+        )
+    )
+
+
 @pytest.mark.integration
 def test_stale_queued_is_failed() -> None:
     host = new_host()
@@ -29,6 +39,7 @@ def test_stale_queued_is_failed() -> None:
     async def scenario() -> None:
         try:
             async with pg_session() as owner:
+                await _ensure_control_active(owner)
                 job = await create_queued_job(owner, host=host)
                 await _backdate(owner, job.id, 3600)
                 await owner.commit()
@@ -69,6 +80,7 @@ def test_fresh_queued_is_untouched() -> None:
     async def scenario() -> None:
         try:
             async with pg_session() as owner:
+                await _ensure_control_active(owner)
                 job = await create_queued_job(owner, host=host)
                 await owner.commit()
 
@@ -94,6 +106,7 @@ def test_quarantined_host_is_untouched() -> None:
     async def scenario() -> None:
         try:
             async with pg_session() as owner:
+                await _ensure_control_active(owner)
                 job = await create_queued_job(owner, host=host)
                 await _backdate(owner, job.id, 3600)
                 owner.add(
@@ -125,6 +138,7 @@ def test_batch_limit_is_respected() -> None:
     async def scenario() -> None:
         try:
             async with pg_session() as owner:
+                await _ensure_control_active(owner)
                 for host in hosts:
                     job = await create_queued_job(owner, host=host)
                     await _backdate(owner, job.id, 3600)

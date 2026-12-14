@@ -76,3 +76,7 @@ class InvalidReleaseInputError(ScanJobServiceError):
 
 class TargetResolutionError(ScanJobServiceError):
     """ホスト名の名前解決に失敗した。"""
+
+
+class StopLockTimeoutError(ScanJobServiceError):
+    """全体停止スイッチのロック取得がタイムアウトした。"""

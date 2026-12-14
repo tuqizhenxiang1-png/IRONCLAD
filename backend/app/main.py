@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.errors import ApiError
-from app.api.routes import health, jobs
+from app.api.routes import admin_control, health, jobs
 from app.core.config import Settings, get_settings
 from app.core.database import Database
 from app.core.logging import configure_logging
@@ -269,6 +269,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(jobs.router)
+    app.include_router(admin_control.router)
     return app
 
 

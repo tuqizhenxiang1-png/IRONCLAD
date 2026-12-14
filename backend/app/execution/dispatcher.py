@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Final
 
 from sqlalchemy import update
@@ -10,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.execution.adapters import http_adapter
 from app.models.scan_job import ScanJob
+from app.services import stop_control, stop_gate
 from app.services.event_service import append_event
 from app.services.http_scan import ScanFailure
 from app.services.registry import get_tool
-from app.services.scope_enforcement import Verdict, evaluate
+from app.services.scope_enforcement import Decision, Reason, Verdict, evaluate
 from app.services.target_normalizer import InvalidTargetUrlError, normalize_target
 from app.services.ticket import TicketReplayedError, consume, issue, verify
 
@@ -32,15 +32,12 @@ class Dispatcher:
         self,
         engine: AsyncEngine,
         *,
-        stop_flag: asyncio.Event | None = None,
+        gate: stop_gate.StopGate | None = None,
         adapter: Any = None,
     ) -> None:
         self._engine = engine
-        self._stop = stop_flag
+        self._gate = gate
         self._adapter = adapter or http_adapter.run
-
-    def _stopped(self) -> bool:
-        return self._stop is not None and self._stop.is_set()
 
     async def run(self, job: Any, scope: Any, update: Any, cancel: Any) -> Any:
         try:
@@ -51,6 +48,18 @@ class Dispatcher:
         method = _select_method(scope)
 
         async with AsyncSession(self._engine) as session:
+            try:
+                snapshot = await stop_control.read_control(session)
+            except Exception as exc:
+                raise ScanFailure("SCANNER_ERROR", "gate:control_unavailable") from exc
+
+            if stop_control.is_blocked(snapshot):
+                await self._record(
+                    session, job, Decision(Verdict.REJECTED, Reason.STOPPED)
+                )
+                await session.commit()
+                raise ScanFailure("SCANNER_ERROR", "gate:stopped")
+
             tool = await get_tool(session, TOOL_ID)
             decision = evaluate(
                 tool_id=TOOL_ID,
@@ -60,7 +69,7 @@ class Dispatcher:
                 host=target.target_host,
                 port=target.effective_port,
                 path=target.path,
-                stopped=self._stopped(),
+                stopped=False,
             )
             if decision.verdict is not Verdict.ALLOWED:
                 await self._record(session, job, decision)
@@ -99,7 +108,9 @@ class Dispatcher:
 
             await session.commit()
 
-        if self._stopped():
+        if self._gate is not None and self._gate.blocked(
+            interval=stop_control.HEARTBEAT_INTERVAL_SECONDS
+        ):
             raise ScanFailure("SCANNER_ERROR", "gate:stopped")
 
         return await self._adapter(job, scope, update, cancel)
