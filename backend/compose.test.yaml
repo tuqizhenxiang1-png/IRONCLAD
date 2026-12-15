@@ -1,0 +1,29 @@
+services:
+  redirect-fixture:
+    image: python:3.12-slim
+    command:
+      - python
+      - -c
+      - |
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import parse_qs, urlsplit
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = parse_qs(urlsplit(self.path).query)
+                to = q.get("to", [""])[0]
+                if not to:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                self.send_response(302)
+                self.send_header("Location", to)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+
+        HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+    restart: "no"
+    networks:
+      - lab

@@ -73,6 +73,8 @@ class ScanErrorCode(StrEnum):
     INTERNAL = "INTERNAL"
     STALE_QUEUED = "STALE_QUEUED"
     COST_OVERAGE = "COST_OVERAGE"
+    SCOPE_VIOLATION = "SCOPE_VIOLATION"
+    SCHEME_DOWNGRADE = "SCHEME_DOWNGRADE"
 
 
 class ScanEventType(StrEnum):
@@ -301,7 +303,7 @@ class ScanJob(Base):
         CheckConstraint(
             "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
             "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED',"
-            "'INTERNAL','STALE_QUEUED','COST_OVERAGE')",
+            "'INTERNAL','STALE_QUEUED','COST_OVERAGE','SCOPE_VIOLATION','SCHEME_DOWNGRADE')",
             name="scan_error_code",
         ),
         CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),

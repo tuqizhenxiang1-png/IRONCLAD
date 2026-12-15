@@ -202,7 +202,9 @@ async def scan(
                 scope.ensure_allowed(host, port, path)
                 addresses = await resolve_addresses(host, port)
                 verify_resolved_ips(scope, addresses)
-            except (InvalidTargetUrlError, ScopeViolationError, OSError) as exc:
+            except ScopeViolationError as exc:
+                raise ScanFailure("SCOPE_VIOLATION", str(exc)) from exc
+            except (InvalidTargetUrlError, OSError) as exc:
                 raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
             _check_deadline(deadline)
 
@@ -279,7 +281,13 @@ async def scan(
                 if followed >= scope.max_redirects:
                     raise ScanFailure("SCANNER_ERROR", "too many redirects")
                 followed += 1
-                url = urljoin(url, location)
+                next_url = urljoin(url, location)
+                if (
+                    urlsplit(url).scheme == "https"
+                    and urlsplit(next_url).scheme == "http"
+                ):
+                    raise ScanFailure("SCHEME_DOWNGRADE", "https to http")
+                url = next_url
                 continue
             break
 

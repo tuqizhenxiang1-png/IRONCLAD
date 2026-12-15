@@ -299,7 +299,7 @@ def test_mock_rejects_redirect_to_host_outside_scope(
     with pytest.raises(ScanFailure) as excinfo:
         _run(handler, _scope())
 
-    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert excinfo.value.code == "SCOPE_VIOLATION"
 
 
 def test_mock_maps_resolver_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -768,18 +768,19 @@ def test_deadline_checked_before_second_hop_send(monkeypatch: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "location",
+    ("location", "expected_code"),
     [
-        f"https://{HOST}/public/ok/../admin",
-        "/public/ok/%2e%2e/admin",
-        "/public/%61dmin",
-        "/public//admin",
-        "/public/ok\\admin",
+        (f"https://{HOST}/public/ok/../admin", "SCOPE_VIOLATION"),
+        ("/public/ok/%2e%2e/admin", "SCOPE_VIOLATION"),
+        ("/public/%61dmin", "SCOPE_VIOLATION"),
+        ("/public//admin", "TARGET_UNREACHABLE"),
+        ("/public/ok\\admin", "TARGET_UNREACHABLE"),
     ],
 )
 def test_mock_rejects_redirect_path_normalization_bypass(
     monkeypatch: pytest.MonkeyPatch,
     location: str,
+    expected_code: str,
 ) -> None:
     sent: list[str] = []
     resolve_calls: list[str] = []
@@ -799,7 +800,7 @@ def test_mock_rejects_redirect_path_normalization_bypass(
     with pytest.raises(ScanFailure) as excinfo:
         _run(handler, scope, url=f"https://{HOST}/public")
 
-    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert excinfo.value.code == expected_code
     assert len(sent) == 1
     assert len(resolve_calls) == 1
 
@@ -864,7 +865,7 @@ def test_mock_rejects_redirect_to_uncompressed_excluded_ipv6(
     with pytest.raises(ScanFailure) as excinfo:
         _run(handler, scope, url=f"https://{HOST}/public")
 
-    assert excinfo.value.code == "TARGET_UNREACHABLE"
+    assert excinfo.value.code == "SCOPE_VIOLATION"
     assert len(sent) == 1
 
 
