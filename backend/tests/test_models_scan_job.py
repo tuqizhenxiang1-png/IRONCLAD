@@ -65,6 +65,8 @@ def test_scan_jobs_columns() -> None:
         "scope_version", "fence", "lease_owner", "lease_expires_at", "row_version",
         "created_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",
         "assessment_id", "step_count", "chain_head_hash", "chain_length",
+        "cost_budget", "cost_used", "cost_used_estimated", "cost_reserved",
+        "cost_reserved_fence", "cost_reservation_id", "cost_reservation_state",
     }
     assert set(_table(ScanJob).c.keys()) == expected
 
@@ -132,6 +134,9 @@ def test_scan_jobs_checks() -> None:
         "ck_scan_jobs_fence_non_negative",
         "ck_scan_jobs_step_count",
         "ck_scan_jobs_chain_length",
+        "ck_scan_jobs_cost_nonneg",
+        "ck_scan_jobs_cost_estimated",
+        "ck_scan_jobs_cost_state",
         "ck_scan_jobs_scanner_type",
         "ck_scan_jobs_scan_profile",
         "ck_scan_jobs_error_code_length",
@@ -165,6 +170,7 @@ def test_scan_jobs_error_code_values() -> None:
     for value in (
         "VALIDATION_FAILED", "TARGET_UNREACHABLE", "TIMEOUT", "SCANNER_ERROR",
         "LEASE_EXPIRED", "CANCEL_UNCONFIRMED", "INTERNAL", "STALE_QUEUED",
+        "COST_OVERAGE",
     ):
         assert f"'{value}'" in sql
 

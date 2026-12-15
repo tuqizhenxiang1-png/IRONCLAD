@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
 from typing import Any, Final
 
 from sqlalchemy import update
@@ -9,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.execution.adapters import http_adapter
 from app.models.scan_job import ScanJob
-from app.services import stop_control, stop_gate
+from app.services import cost_control, stop_control, stop_gate
+from app.services.cost_control import ReserveStatus, SettleResult
 from app.services.event_service import append_event
 from app.services.http_scan import ScanFailure
 from app.services.registry import get_tool
@@ -17,8 +20,18 @@ from app.services.scope_enforcement import Decision, Reason, Verdict, evaluate
 from app.services.target_normalizer import InvalidTargetUrlError, normalize_target
 from app.services.ticket import TicketReplayedError, consume, issue, verify
 
+logger = logging.getLogger(__name__)
+
 TOOL_ID: Final[str] = "http_fetch"
 MAX_STEPS: Final[int] = 1
+
+_OK_SETTLE: Final[frozenset[SettleResult]] = frozenset(
+    {
+        SettleResult.SETTLED,
+        SettleResult.ALREADY_SETTLED,
+        SettleResult.RESERVATION_RECLAIMED,
+    }
+)
 
 
 def _select_method(scope: Any) -> str:
@@ -76,6 +89,9 @@ class Dispatcher:
                 await session.commit()
                 raise ScanFailure("SCANNER_ERROR", f"gate:{decision.reason}")
 
+            assert tool is not None
+            bound = tool.cost_upper_bound
+
             token, claims = issue(
                 job_id=job.id,
                 fence=job.fence,
@@ -98,6 +114,12 @@ class Dispatcher:
                 scope=scope,
             )
 
+            status, rid = await cost_control.reserve(
+                session, job_id=job.id, fence=job.fence, amount=bound
+            )
+            if status is ReserveStatus.INSUFFICIENT:
+                raise ScanFailure("SCANNER_ERROR", "gate:cost_limit")
+
             if not await _bump_step(session, job.id):
                 raise ScanFailure("SCANNER_ERROR", "gate:step_limit")
 
@@ -111,9 +133,65 @@ class Dispatcher:
         if self._gate is not None and self._gate.blocked(
             interval=stop_control.HEARTBEAT_INTERVAL_SECONDS
         ):
+            await self._settle(job, rid, bound, 0, estimated=False)
             raise ScanFailure("SCANNER_ERROR", "gate:stopped")
 
-        return await self._adapter(job, scope, update, cancel)
+        try:
+            outcome = await self._adapter(job, scope, update, cancel)
+        except BaseException:
+            await self._settle(job, rid, bound, bound, estimated=True)
+            raise
+
+        if bound == 0:
+            actual = 0
+            estimated = False
+        elif outcome.cost_units is None:
+            actual = bound
+            estimated = True
+        else:
+            actual = outcome.cost_units
+            estimated = False
+
+        await self._settle(job, rid, bound, actual, estimated=estimated)
+
+        if bound and actual > bound:
+            raise ScanFailure("COST_OVERAGE", f"{actual}>{bound}")
+        return outcome
+
+    async def _settle(
+        self,
+        job: Any,
+        rid: uuid.UUID | None,
+        reserved_amount: int,
+        actual_amount: int,
+        *,
+        estimated: bool = False,
+    ) -> None:
+        if rid is None:
+            return
+        try:
+            async with AsyncSession(self._engine) as session:
+                res = await cost_control.settle(
+                    session,
+                    job_id=job.id,
+                    fence=job.fence,
+                    reservation_id=rid,
+                    reserved_amount=reserved_amount,
+                    actual_amount=actual_amount,
+                    estimated=estimated,
+                )
+                await session.commit()
+            if res not in _OK_SETTLE:
+                logger.warning(
+                    "cost_settle_unexpected job=%s rid=%s result=%s",
+                    job.id,
+                    rid,
+                    res.value,
+                )
+        except Exception:
+            logger.warning(
+                "cost_settle_failed job=%s rid=%s", job.id, rid, exc_info=True
+            )
 
     async def _record(self, session: AsyncSession, job: Any, decision: Any) -> None:
         await append_event(

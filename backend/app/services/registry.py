@@ -16,6 +16,7 @@ class ToolSpec:
     operation_tier: int
     timeout_ms: int
     enabled: bool
+    cost_upper_bound: int = 0
 
 
 async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
@@ -26,6 +27,7 @@ async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
                 ToolRegistry.operation_tier,
                 ToolRegistry.timeout_ms,
                 ToolRegistry.enabled,
+                ToolRegistry.cost_upper_bound,
             ).where(ToolRegistry.tool_id == tool_id)
         )
     ).first()
@@ -36,4 +38,5 @@ async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
         operation_tier=row[1],
         timeout_ms=row[2],
         enabled=row[3],
+        cost_upper_bound=row[4],
     )

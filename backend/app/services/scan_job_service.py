@@ -43,6 +43,7 @@ from app.services.errors import (
     ProgressRegressionError,
     TransactionBoundaryError,
 )
+from app.services import cost_control
 from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
 from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
@@ -806,6 +807,7 @@ async def claim_next_job(
             return None
 
         new_fence = claimed[0]
+        await cost_control.reclaim(session, job_id=job_id)
 
         await append_event(
             session,

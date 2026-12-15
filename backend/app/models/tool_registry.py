@@ -42,6 +42,9 @@ class ToolRegistry(Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    cost_upper_bound: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     created_at: Mapped[Any] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
@@ -53,4 +56,5 @@ class ToolRegistry(Base):
         ),
         CheckConstraint("timeout_ms > 0", name="timeout_ms"),
         CheckConstraint("retry_max >= 0", name="retry_max"),
+        CheckConstraint("cost_upper_bound >= 0", name="cost_upper_bound"),
     )

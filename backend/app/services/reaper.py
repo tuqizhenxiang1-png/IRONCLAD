@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scan_host_quarantine import QuarantineReason, ScanHostQuarantine
 from app.models.scan_job import ScanJob
-from app.services import stop_control
+from app.services import cost_control, stop_control
 from app.services.errors import ScanJobServiceError
 from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
@@ -89,6 +89,7 @@ async def reap_expired_job(
         job_id, old_status, old_fence, old_owner, job_host = candidate
 
         await acquire_host_lock(session, job_host)
+        await cost_control.reclaim(session, job_id=job_id)
 
         reason = EXPIRY_REASON_BY_STATUS[old_status]
 

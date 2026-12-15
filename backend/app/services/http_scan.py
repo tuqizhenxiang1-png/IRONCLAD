@@ -74,6 +74,7 @@ class ScanOutcome:
     elapsed_ms: int
     final_url: str
     progress: int
+    cost_units: int | None = None
 
 
 def _authority(host: str) -> str:
@@ -112,6 +113,7 @@ def _outcome(
     started: float,
     final_url: str,
     progress: int,
+    cost_units: int | None = None,
 ) -> ScanOutcome:
     return ScanOutcome(
         status_code=status_code,
@@ -120,6 +122,7 @@ def _outcome(
         elapsed_ms=int((time.monotonic() - started) * 1000),
         final_url=final_url,
         progress=progress,
+        cost_units=cost_units,
     )
 
 
@@ -155,6 +158,7 @@ async def scan(
             started=started,
             final_url=url,
             progress=persisted,
+            cost_units=0,
         )
 
     await update(10, "resolve")
@@ -166,6 +170,7 @@ async def scan(
             started=started,
             final_url=url,
             progress=persisted,
+            cost_units=0,
         )
     persisted = 10
 
@@ -286,6 +291,7 @@ async def scan(
             started=started,
             final_url=url,
             progress=persisted,
+            cost_units=0,
         )
 
     await update(95, "analyze")
@@ -297,6 +303,7 @@ async def scan(
             started=started,
             final_url=url,
             progress=persisted,
+            cost_units=0,
         )
     persisted = 95
 
@@ -309,6 +316,7 @@ async def scan(
             started=started,
             final_url=url,
             progress=persisted,
+            cost_units=0,
         )
     return _outcome(
         status_code=status,
@@ -317,4 +325,5 @@ async def scan(
         started=started,
         final_url=url,
         progress=99,
+        cost_units=0,
     )

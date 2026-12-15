@@ -72,6 +72,7 @@ class ScanErrorCode(StrEnum):
     USER_CANCELLED = "USER_CANCELLED"
     INTERNAL = "INTERNAL"
     STALE_QUEUED = "STALE_QUEUED"
+    COST_OVERAGE = "COST_OVERAGE"
 
 
 class ScanEventType(StrEnum):
@@ -220,6 +221,25 @@ class ScanJob(Base):
     chain_length: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=text("0")
     )
+    cost_budget: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("100")
+    )
+    cost_used: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    cost_used_estimated: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    cost_reserved: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    cost_reserved_fence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_reservation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    cost_reservation_state: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'none'")
+    )
     lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(
@@ -248,6 +268,23 @@ class ScanJob(Base):
         CheckConstraint("step_count >= 0", name="step_count"),
         CheckConstraint("chain_length >= 0", name="chain_length"),
         CheckConstraint(
+            "cost_budget >= 0 AND cost_used >= 0 "
+            "AND cost_used_estimated >= 0 AND cost_reserved >= 0",
+            name="cost_nonneg",
+        ),
+        CheckConstraint("cost_used_estimated <= cost_used", name="cost_estimated"),
+        CheckConstraint(
+            "(cost_reservation_state = 'none' AND cost_reserved = 0 "
+            "AND cost_reservation_id IS NULL AND cost_reserved_fence IS NULL) "
+            "OR (cost_reservation_state = 'held' AND cost_reserved > 0 "
+            "AND cost_reservation_id IS NOT NULL AND cost_reserved_fence IS NOT NULL) "
+            "OR (cost_reservation_state = 'settled' AND cost_reserved = 0 "
+            "AND cost_reservation_id IS NOT NULL) "
+            "OR (cost_reservation_state = 'reclaimed' AND cost_reserved = 0 "
+            "AND cost_reservation_id IS NOT NULL)",
+            name="cost_state",
+        ),
+        CheckConstraint(
             "processed_url_count <= planned_url_count",
             name="processed_within_planned",
         ),
@@ -264,7 +301,7 @@ class ScanJob(Base):
         CheckConstraint(
             "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
             "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED',"
-            "'INTERNAL','STALE_QUEUED')",
+            "'INTERNAL','STALE_QUEUED','COST_OVERAGE')",
             name="scan_error_code",
         ),
         CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),

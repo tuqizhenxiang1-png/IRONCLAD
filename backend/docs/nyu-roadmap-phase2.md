@@ -15,6 +15,8 @@
   数値はフェーズ7の計測で確定する。
 - 丸めは ROUND_HALF_UP、負値は 0、上限は 2,147,483,647 でクランプし、
   クランプした事実を保持する。
+- `scan_jobs.cost_budget` は暫定 **100**。`Assessment.budget.cost` の `create_job`
+  取り込みは未実装であり、Assessment 単位の予算制御は未完成。
 
 ## 判定
 
