@@ -45,6 +45,9 @@ class ToolRegistry(Base):
     cost_upper_bound: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
     )
+    required_validation_capability: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'none'")
+    )
     created_at: Mapped[Any] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
@@ -57,4 +60,8 @@ class ToolRegistry(Base):
         CheckConstraint("timeout_ms > 0", name="timeout_ms"),
         CheckConstraint("retry_max >= 0", name="retry_max"),
         CheckConstraint("cost_upper_bound >= 0", name="cost_upper_bound"),
+        CheckConstraint(
+            "required_validation_capability IN ('none','passive','active')",
+            name="required_validation_capability",
+        ),
     )

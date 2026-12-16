@@ -105,6 +105,10 @@ class ExecutionStep(Base):
     updated_at: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=False)
     started_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gate_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    execution_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gate_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tool_version: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_execution_steps"),
@@ -115,6 +119,14 @@ class ExecutionStep(Base):
             "state IN ('pending','awaiting_approval','running','succeeded',"
             "'failed','skipped','rejected')",
             name="state",
+        ),
+        CheckConstraint(
+            "gate_decision IN ('allowed','approval_required','rejected')",
+            name="gate_decision",
+        ),
+        CheckConstraint(
+            "execution_status IN ('success','partial','timeout','cancelled','error')",
+            name="execution_status",
         ),
         Index("ix_execution_steps_assessment_state", "assessment_id", "state"),
         Index("ix_execution_steps_scan_job", "scan_job_id"),
