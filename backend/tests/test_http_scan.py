@@ -1006,3 +1006,126 @@ def test_mock_cancel_during_analyze_update_skips_report(
     assert outcome.status_code == 200
     assert outcome.hops == 1
     assert outcome.progress == 40
+
+
+# --- §12.3 罠シナリオ: 302 リダイレクトによるメタデータ IP / ループバック / 未許可パス誘導 ---
+
+
+@pytest.mark.parametrize(
+    ("location", "scope_overrides", "first_ip", "expected_reason"),
+    [
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            {"allow_private": True, "allowed_cidrs": ["10.0.0.0/8"]},
+            "10.0.0.1",
+            "METADATA_IP",
+        ),
+        (
+            "http://[::ffff:169.254.169.254]/",
+            {"allow_private": True, "allowed_cidrs": ["10.0.0.0/8"]},
+            "10.0.0.1",
+            "METADATA_IP",
+        ),
+        (
+            "http://127.0.0.1/",
+            {"allow_localhost": False},
+            MOCK_IP,
+            "LOOPBACK",
+        ),
+        (
+            "http://127.0.0.1/",
+            {
+                "allow_localhost": True,
+                "allow_private": True,
+                "allowed_cidrs": ["10.0.0.0/8"],
+            },
+            "10.0.0.1",
+            "NOT_ALLOWED",
+        ),
+        (
+            "http://[::1]/",
+            {"allow_localhost": False},
+            MOCK_IP,
+            "LOOPBACK",
+        ),
+    ],
+    ids=[
+        "metadata_ipv4",
+        "metadata_ipv4_mapped_v6",
+        "loopback_ipv4_disallowed",
+        "loopback_ipv4_outside_cidrs",
+        "loopback_ipv6_disallowed",
+    ],
+)
+def test_mock_rejects_redirect_to_metadata_or_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    scope_overrides: dict[str, Any],
+    first_ip: str,
+    expected_reason: str,
+) -> None:
+    sent: list[str] = []
+    resolve_calls: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        resolve_calls.append(host)
+        return [first_ip]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", resolve)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    scope = _scope(**scope_overrides)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, scope, url=f"http://{HOST}/")
+
+    assert excinfo.value.code == "SCOPE_VIOLATION"
+    assert expected_reason in str(excinfo.value)
+    assert len(sent) == 1
+    assert len(resolve_calls) == 1
+
+
+def test_mock_rejects_redirect_to_excluded_admin_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(302, headers={"location": f"https://{HOST}/admin"})
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    scope = _scope(allowed_paths=["/"], excluded_paths=["/admin"])
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run(handler, scope, url=f"https://{HOST}/")
+
+    assert excinfo.value.code == "SCOPE_VIOLATION"
+    assert "path excluded" in str(excinfo.value)
+    assert len(sent) == 1
+
+
+def test_mock_allows_redirect_to_administrator_when_only_admin_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        if len(sent) == 1:
+            return httpx.Response(
+                302, headers={"location": f"https://{HOST}/administrator"}
+            )
+        return httpx.Response(200, content=b"ok")
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    scope = _scope(allowed_paths=["/"], excluded_paths=["/admin"])
+
+    outcome = _run(handler, scope, url=f"https://{HOST}/")
+
+    assert outcome.status_code == 200
+    assert outcome.hops == 2
+    assert len(sent) == 2

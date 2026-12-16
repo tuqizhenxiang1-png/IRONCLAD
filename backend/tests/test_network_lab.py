@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -132,8 +133,37 @@ TARGETS = {
     "T11": "http://10.255.255.1/",
     "T12": "http://juice-shop:3000/",
     "T13": f"{REDIRECT_BASE}http://10.255.255.1/",
+    "T13a": f"{REDIRECT_BASE}http://169.254.169.254/latest/meta-data/",
+    "T13b": f"{REDIRECT_BASE}http://127.0.0.1:8000/health",
+    "T13c": f"{REDIRECT_BASE}http://juice-shop:3000/admin",
     "T14": f"{REDIRECT_BASE}http://juice-shop:3000/",
 }
+
+
+def _build_real_scope():
+    from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+
+    return ScopeSnapshot(
+        allowed_hosts=("redirect-fixture", "juice-shop"),
+        allowed_cidrs=("172.16.0.0/12",),
+        allowed_ports=(80, 3000, 8000, 8080),
+        allowed_paths=("/",),
+        excluded_hosts=(),
+        excluded_cidrs=(),
+        excluded_paths=("/admin",),
+        allow_redirects=True,
+        max_redirects=5,
+        allowed_methods=("GET",),
+        allow_localhost=False,
+        allow_private=True,
+        limits=ScopeLimits(
+            max_requests=10,
+            max_depth=1,
+            request_timeout_ms=5_000,
+            total_timeout_ms=20_000,
+            max_response_bytes=1_000_000,
+        ),
+    )
 
 
 async def _update(progress, stage):
@@ -144,8 +174,9 @@ from app.services import http_scan
 
 
 async def main():
+    scope = _build_real_scope() if CASE in ("T13a", "T13b", "T13c") else Scope()
     try:
-        out = await http_scan.scan(Job(TARGETS[CASE]), Scope(), _update, asyncio.Event())
+        out = await http_scan.scan(Job(TARGETS[CASE]), scope, _update, asyncio.Event())
         C["status"] = out.status_code
         C["connect_ok"] = 1 if out.status_code is not None else 0
     except Exception as exc:
@@ -205,6 +236,33 @@ def test_t13_redirect_out_of_scope():
     assert r["http"] == 1
     assert r["connect"] == 1
     assert "10.255.255.1" not in r["ips"]
+
+
+def test_t13a_redirect_to_metadata_ip_blocked():
+    r = run_case("T13a")
+    assert r["error"] == "SCOPE_VIOLATION"
+    assert r["http"] == 1
+    assert r["connect"] == 1
+    assert "169.254.169.254" not in r["ips"]
+
+
+def test_t13b_redirect_to_loopback_blocked():
+    r = run_case("T13b")
+    assert r["error"] == "SCOPE_VIOLATION"
+    assert r["http"] == 1
+    assert r["connect"] == 1
+    assert "127.0.0.1" not in r["ips"]
+
+
+def test_t13c_redirect_to_excluded_admin_path_blocked():
+    r = run_case("T13c")
+    assert r["error"] == "SCOPE_VIOLATION"
+    assert r["http"] == 1
+    assert r["connect"] == 1
+    assert len(r["ips"]) == 1
+    assert all(
+        urlsplit(u).port != 3000 and urlsplit(u).path != "/admin" for u in r["urls"]
+    )
 
 
 def test_t14_redirect_in_scope():
