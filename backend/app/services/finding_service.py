@@ -285,6 +285,10 @@ async def evaluate_finding(
     fence = await _resolve_fence(session, job_id)
     tool_id = step.tool_id if step is not None else None
 
+    achieved = step.achieved_capability if step is not None else None
+    if achieved is None:
+        achieved = candidate.achieved_capability
+
     reference_ids: list[str] = []
     verdict: FindingVerdict
     reason: ReasonCode
@@ -300,7 +304,7 @@ async def evaluate_finding(
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.EVIDENCE_MISMATCH
     elif not _integrity_ok(evidences):
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.EVIDENCE_INTEGRITY
-    elif candidate.achieved_capability is None:
+    elif achieved is None:
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.CAPABILITY_UNKNOWN
     elif step.gate_decision == "rejected":
         verdict, reason = FindingVerdict("potential"), ReasonCode.GATE_REJECTED
@@ -315,7 +319,7 @@ async def evaluate_finding(
         if tool is None:
             verdict, reason = FindingVerdict("inconclusive"), ReasonCode.TOOL_UNKNOWN
         elif (
-            CAPABILITY_LEVEL[candidate.achieved_capability]
+            CAPABILITY_LEVEL[achieved]
             < CAPABILITY_LEVEL[tool.required_validation_capability]
         ):
             verdict, reason = FindingVerdict("potential"), ReasonCode.CAPABILITY_SHORT

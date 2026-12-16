@@ -1051,3 +1051,479 @@ def test_worker_cancelling_race_records_single_evidence() -> None:
             await _cleanup_with_assessment(host, aid)
 
     run_pg(scenario)
+
+
+async def _insert_running_step(
+    owner: AsyncSession, aid: uuid.UUID, job_id: uuid.UUID
+) -> uuid.UUID:
+    return (
+        await owner.execute(
+            text(
+                "INSERT INTO execution_steps ("
+                "assessment_id, scan_job_id, step_index, tool_id, proposal_hash, "
+                "tool_input, tier, scope_version, state, updated_at, started_at, "
+                "gate_decision, gate_reason, tool_version, achieved_capability"
+                ") VALUES ("
+                ":aid, :jid, 1, 'http_fetch', :ph, '{}'::jsonb, 1, 1, 'running', "
+                "now(), now(), 'allowed', 'ok', '1', 'passive'"
+                ") RETURNING id"
+            ),
+            {"aid": aid, "jid": job_id, "ph": uuid.uuid4().hex},
+        )
+    ).scalar_one()
+
+
+@pytest.mark.integration
+def test_worker_links_evidence_and_closes_step_on_completion() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=10,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="ok",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                    execution_step_id=step_id,
+                )
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                ev_step = (
+                    await owner.execute(
+                        text(
+                            "SELECT execution_step_id FROM evidences "
+                            "WHERE assessment_id = :aid"
+                        ),
+                        {"aid": aid},
+                    )
+                ).scalar_one()
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert ev_step == step_id
+            assert step_row[0] == "succeeded"
+            assert step_row[1] == "success"
+            assert step_row[2] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_closes_step_as_cancelled_on_cancel() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                async with AsyncSession(engine) as session:
+                    await request_cancel(session, job_id=j.id)
+                cancel.set()
+                return ScanOutcome(
+                    status_code=None,
+                    hops=0,
+                    bytes_read=0,
+                    elapsed_ms=1,
+                    final_url=j.target_url,
+                    progress=20,
+                    execution_step_id=step_id,
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                job_row = await owner.get(ScanJob, job.id)
+                assert job_row is not None
+                assert job_row.status == "cancelled"
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert step_row[0] == "failed"
+            assert step_row[1] == "cancelled"
+            assert step_row[2] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_closes_step_as_lease_lost() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                # 外部でリースを奪取（fence インクリメント）して heartbeat に失効を検知させる
+                async with pg_session() as owner:
+                    await owner.execute(
+                        text(
+                            "UPDATE scan_jobs SET fence = fence + 1, "
+                            "lease_owner = 'other-worker' WHERE id = :jid"
+                        ),
+                        {"jid": j.id},
+                    )
+                    await owner.commit()
+                await asyncio.wait_for(cancel.wait(), timeout=2.0)
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=10,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=50,
+                    execution_step_id=step_id,
+                )
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=0.02,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, error_code, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert step_row[0] == "failed"
+            assert step_row[1] == "error"
+            assert step_row[2] == "LEASE_LOST"
+            assert step_row[3] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("status_code", "progress", "expect_ev"),
+    [
+        (None, 99, 0),
+        (200, 50, 1),
+    ],
+)
+def test_worker_closes_step_as_partial(
+    status_code: int | None, progress: int, expect_ev: int
+) -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                return ScanOutcome(
+                    status_code=status_code,
+                    hops=0 if status_code is None else 1,
+                    bytes_read=0 if status_code is None else 8,
+                    elapsed_ms=2,
+                    final_url=j.target_url,
+                    progress=progress,
+                    execution_step_id=step_id,
+                )
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                ev_count = (
+                    await owner.execute(
+                        text("SELECT count(*) FROM evidences WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                ).scalar_one()
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert ev_count == expect_ev
+            assert step_row[0] == "succeeded"
+            assert step_row[1] == "partial"
+            assert step_row[2] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_cancelling_race_closes_step_and_records_single_evidence() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                async with AsyncSession(engine) as session:
+                    await request_cancel(session, job_id=j.id)
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=4,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="race",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                    execution_step_id=step_id,
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                ev_rows = (
+                    await owner.execute(
+                        text(
+                            "SELECT execution_step_id FROM evidences "
+                            "WHERE assessment_id = :aid"
+                        ),
+                        {"aid": aid},
+                    )
+                ).scalars().all()
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert ev_rows == [step_id]
+            assert step_row[0] == "succeeded"
+            assert step_row[1] == "success"
+            assert step_row[2] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_completion_keeps_success_when_cancel_event_arrives_late() -> None:
+    """完了経路へ入った後に cancel イベントが後着しても execution_status='success' を維持する。"""
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                step_id = await _insert_running_step(owner, aid, job.id)
+                await owner.commit()
+
+            engine = _engine()
+            captured_cancel: list[asyncio.Event] = []
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                captured_cancel.append(cancel)
+                await update(50, "fetch")
+                async with AsyncSession(engine) as session:
+                    await request_cancel(session, job_id=j.id)
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=6,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="late",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                    execution_step_id=step_id,
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                orig_is_cancelling = worker._is_cancelling
+
+                async def _is_cancelling_and_set_late_cancel(
+                    jid: uuid.UUID, f: int
+                ) -> bool:
+                    # 完了経路進入後・再試行前に cancel イベントが後着する状況を再現
+                    captured_cancel[0].set()
+                    return await orig_is_cancelling(jid, f)
+
+                worker._is_cancelling = _is_cancelling_and_set_late_cancel  # type: ignore[method-assign]
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            assert captured_cancel[0].is_set() is True
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status, finished_at "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+            assert step_row[0] == "succeeded"
+            assert step_row[1] == "success"
+            assert step_row[2] is not None
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)

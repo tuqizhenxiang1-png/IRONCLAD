@@ -37,6 +37,7 @@ async def _setup_env(
     *,
     gate_decision: str | None = "allowed",
     execution_status: str | None = "success",
+    achieved_capability: str | None = None,
     tool_id: str = "http_fetch",
     with_job: bool = True,
     evidence_payloads: list[dict[str, Any]] | None = None,
@@ -81,10 +82,10 @@ async def _setup_env(
                     "INSERT INTO execution_steps ("
                     "assessment_id, scan_job_id, step_index, tool_id, proposal_hash, "
                     "tool_input, tier, scope_version, state, updated_at, "
-                    "gate_decision, execution_status"
+                    "gate_decision, execution_status, achieved_capability"
                     ") VALUES ("
                     ":aid, :jid, 1, :tid, :ph, '{}'::jsonb, 1, 1, 'succeeded', now(), "
-                    ":gd, :es"
+                    ":gd, :es, :ac"
                     ") RETURNING id"
                 ),
                 {
@@ -94,6 +95,7 @@ async def _setup_env(
                     "ph": uuid.uuid4().hex,
                     "gd": gate_decision,
                     "es": execution_status,
+                    "ac": achieved_capability,
                 },
             )
         ).scalar_one()
@@ -1004,5 +1006,82 @@ def test_unlinkable_evidence_is_not_linked() -> None:
         finally:
             await _cleanup_env(env_a)
             await _cleanup_env(env_b)
+
+    run_pg(scenario)
+
+
+# --- 10c-2: execution_steps.achieved_capability の優先・フォールバック ---
+
+
+@pytest.mark.integration
+def test_step_achieved_capability_overrides_candidate() -> None:
+    async def scenario() -> None:
+        env_short = await _setup_env(achieved_capability="none")
+        env_ok = await _setup_env(achieved_capability="passive")
+        try:
+            # step='none' が candidate='active' に優先し CAPABILITY_SHORT
+            async with role_session("app_worker") as worker:
+                res_short = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env_short, achieved_capability="active"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert res_short.verdict == FindingVerdict.POTENTIAL
+            assert res_short.reason_code == ReasonCode.CAPABILITY_SHORT
+
+            # step='passive' が candidate='none' に優先し CONFIRMED
+            async with role_session("app_worker") as worker:
+                res_ok = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env_ok, achieved_capability="none"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert res_ok.verdict == FindingVerdict.CONFIRMED
+            assert res_ok.reason_code == ReasonCode.OK
+        finally:
+            await _cleanup_env(env_short)
+            await _cleanup_env(env_ok)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_step_null_achieved_capability_falls_back_to_candidate() -> None:
+    async def scenario() -> None:
+        env = await _setup_env(achieved_capability=None)
+        try:
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env, achieved_capability="passive"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert result.verdict == FindingVerdict.CONFIRMED
+            assert result.reason_code == ReasonCode.OK
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_both_step_and_candidate_capability_null_is_unknown() -> None:
+    async def scenario() -> None:
+        env = await _setup_env(achieved_capability=None)
+        try:
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env, achieved_capability=None),
+                    actor="worker",
+                    commit=True,
+                )
+            assert result.verdict == FindingVerdict.INCONCLUSIVE
+            assert result.reason_code == ReasonCode.CAPABILITY_UNKNOWN
+        finally:
+            await _cleanup_env(env)
 
     run_pg(scenario)

@@ -40,6 +40,11 @@ from app.services.errors import (
     ScopeViolationError,
 )
 from app.services.evidence_service import record_evidence
+from app.services.execution_step_service import (
+    close_step,
+    close_step_in_session,
+    execution_status_for,
+)
 from app.services.ip_gate import resolve_addresses, verify_resolved_ips
 from app.services.reaper import REAPER_BATCH_LIMIT, fail_stale_queued, reap_expired_job
 from app.services.scan_job_service import (
@@ -236,7 +241,21 @@ class Worker:
         *,
         progress: int,
         processed: int,
+        step_id: uuid.UUID | None = None,
     ) -> None:
+        hook: Callable[[AsyncSession], Awaitable[None]] | None = None
+        if step_id is not None:
+
+            async def _close(session: AsyncSession) -> None:
+                await close_step_in_session(
+                    session,
+                    step_id,
+                    state="failed",
+                    execution_status="cancelled",
+                )
+
+            hook = _close
+
         await self._transition(
             job_id,
             "cancelling",
@@ -251,6 +270,8 @@ class Worker:
             planned_url_count=1,
             processed_url_count=processed,
             unreached_url_count=0,
+            evidence=hook,
+            commit=hook is None,
         )
 
     def _updater(
@@ -369,6 +390,21 @@ class Worker:
 
         if lease_lost.is_set():
             # 終端化は Reaper が行う。ここで遷移すると二重になる。
+            if outcome.execution_step_id is not None:
+                try:
+                    await close_step(
+                        self._engine,
+                        outcome.execution_step_id,
+                        state="failed",
+                        execution_status="error",
+                        error_code="LEASE_LOST",
+                    )
+                except Exception:
+                    logger.warning(
+                        "step_close_failed step=%s",
+                        outcome.execution_step_id,
+                        exc_info=True,
+                    )
             logger.info("lease_lost_skip_finalize job=%s", job_id)
             return
 
@@ -380,24 +416,40 @@ class Worker:
 
         if cancel.is_set():
             await self._finish_cancelled(
-                job_id, fence, progress=outcome.progress, processed=processed
+                job_id,
+                fence,
+                progress=outcome.progress,
+                processed=processed,
+                step_id=outcome.execution_step_id,
             )
             return
 
         assessment_id = job.assessment_id
+        step_id = outcome.execution_step_id
+        record_ev = assessment_id is not None and outcome.status_code is not None
         hook: Callable[[AsyncSession], Awaitable[None]] | None = None
-        if assessment_id is not None and outcome.status_code is not None:
+        if record_ev or step_id is not None:
 
             async def _record(session: AsyncSession) -> None:
-                await record_evidence(
-                    session,
-                    assessment_id=assessment_id,
-                    kind="http_response",
-                    source="http_adapter",
-                    payload=_evidence_payload(outcome),
-                    scan_job_id=job_id,
-                    fence=fence,
-                )
+                if record_ev:
+                    assert assessment_id is not None
+                    await record_evidence(
+                        session,
+                        assessment_id=assessment_id,
+                        kind="http_response",
+                        source="http_adapter",
+                        payload=_evidence_payload(outcome),
+                        execution_step_id=step_id,
+                        scan_job_id=job_id,
+                        fence=fence,
+                    )
+                if step_id is not None:
+                    await close_step_in_session(
+                        session,
+                        step_id,
+                        state="succeeded",
+                        execution_status=execution_status_for(outcome, cancelled=False),
+                    )
 
             hook = _record
 

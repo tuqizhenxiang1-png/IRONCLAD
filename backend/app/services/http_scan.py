@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
@@ -86,6 +87,7 @@ class ScanOutcome:
     response_body: str | None = None
     response_body_encoding: str | None = None
     response_truncated: bool = False
+    execution_step_id: uuid.UUID | None = None
 
 
 def _authority(host: str) -> str:

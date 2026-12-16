@@ -17,6 +17,8 @@ class ToolSpec:
     timeout_ms: int
     enabled: bool
     cost_upper_bound: int = 0
+    version: str = ""
+    required_validation_capability: str = "none"
 
 
 async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
@@ -28,6 +30,8 @@ async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
                 ToolRegistry.timeout_ms,
                 ToolRegistry.enabled,
                 ToolRegistry.cost_upper_bound,
+                ToolRegistry.version,
+                ToolRegistry.required_validation_capability,
             ).where(ToolRegistry.tool_id == tool_id)
         )
     ).first()
@@ -39,4 +43,6 @@ async def get_tool(session: AsyncSession, tool_id: str) -> ToolSpec | None:
         timeout_ms=row[2],
         enabled=row[3],
         cost_upper_bound=row[4],
+        version=row[5],
+        required_validation_capability=row[6],
     )
