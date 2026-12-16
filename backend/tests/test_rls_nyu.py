@@ -328,7 +328,33 @@ def test_app_worker_updates_only_state() -> None:
 
 @pytest.mark.integration
 def test_app_worker_has_no_table_level_update() -> None:
-    """E-6: state 以外に UPDATE 権限が残っていないこと（実効・直接・PUBLIC）。"""
+    """E-6: テーブル単位 UPDATE 無し、許可 11 列以外に UPDATE 権限が残っていないこと。"""
+    allowed_cols = (
+        "state",
+        "updated_at",
+        "started_at",
+        "finished_at",
+        "ticket_id",
+        "result_summary",
+        "error_code",
+        "gate_decision",
+        "execution_status",
+        "gate_reason",
+        "achieved_capability",
+    )
+    denied_cols = (
+        "id",
+        "assessment_id",
+        "scan_job_id",
+        "step_index",
+        "tool_id",
+        "proposal_hash",
+        "tool_input",
+        "tier",
+        "scope_version",
+        "created_at",
+        "tool_version",
+    )
 
     async def scenario() -> None:
         async with pg_session() as owner:
@@ -337,22 +363,23 @@ def test_app_worker_has_no_table_level_update() -> None:
                     text("select has_table_privilege('app_worker','execution_steps','UPDATE')")
                 )
             ).scalar_one() is False
-            assert (
+            granted_actual = (
                 await owner.execute(
                     text(
-                        "select has_column_privilege('app_worker','execution_steps','state','UPDATE')"
-                    )
+                        "select c from unnest(CAST(:cols AS text[])) as c"
+                        " where has_column_privilege('app_worker','execution_steps',c,'UPDATE')"
+                    ),
+                    {"cols": list(allowed_cols)},
                 )
-            ).scalar_one() is True
+            ).scalars().all()
+            assert set(granted_actual) == set(allowed_cols)
             others = (
                 await owner.execute(
                     text(
-                        "select c from unnest(array['ticket_id','started_at','finished_at',"
-                        "'result_summary','error_code','updated_at','assessment_id','tool_id',"
-                        "'tier','scope_version','step_index','proposal_hash','tool_input',"
-                        "'created_at','id']) as c"
+                        "select c from unnest(CAST(:cols AS text[])) as c"
                         " where has_column_privilege('app_worker','execution_steps',c,'UPDATE')"
-                    )
+                    ),
+                    {"cols": list(denied_cols)},
                 )
             ).scalars().all()
             assert others == []
@@ -375,7 +402,9 @@ def test_app_worker_has_no_table_level_update() -> None:
                     )
                 )
             ).all()
-            assert [tuple(row) for row in column_grants] == [("app_worker", "state")]
+            assert {tuple(row) for row in column_grants} == {
+                ("app_worker", col) for col in allowed_cols
+            }
             await owner.rollback()
 
     run_pg(scenario)

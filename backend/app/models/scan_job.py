@@ -244,6 +244,9 @@ class ScanJob(Base):
     cost_reservation_state: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'none'")
     )
+    granted_capability: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'none'")
+    )
     lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(
@@ -326,6 +329,10 @@ class ScanJob(Base):
         CheckConstraint(
             "finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at",
             name="finished_after_started",
+        ),
+        CheckConstraint(
+            "granted_capability IN ('none','passive','active')",
+            name="granted_capability",
         ),
         Index(
             "ix_scan_jobs_claimable",

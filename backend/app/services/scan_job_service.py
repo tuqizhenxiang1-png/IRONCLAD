@@ -46,6 +46,7 @@ from app.services.errors import (
     TransactionBoundaryError,
 )
 from app.services import cost_control
+from app.services.capability import Capability, granted_capability_for
 from app.services.cost_budget import (
     SOURCE_ASSESSMENT,
     resolve_cost_budget,
@@ -254,12 +255,21 @@ async def create_job(
     owns = _resolve_commit(session, commit)
     try:
         job_overrides: dict[str, object] = {}
+        granted = Capability.NONE.value
         if assessment_id is not None:
-            stored_budget = await session.scalar(
-                select(Assessment.budget).where(Assessment.id == assessment_id)
-            )
-            if stored_budget is None:
+            row = (
+                await session.execute(
+                    select(
+                        Assessment.budget,
+                        Assessment.mode,
+                        Assessment.autonomy_level,
+                    ).where(Assessment.id == assessment_id)
+                )
+            ).first()
+            if row is None:
                 raise AssessmentNotFoundError(str(assessment_id))
+            stored_budget = row[0]
+            granted = granted_capability_for(row[1], row[2])
             cost_budget, budget_source, was_clamped = resolve_cost_budget(
                 stored_budget
             )
@@ -305,6 +315,7 @@ async def create_job(
             scope_version=1,
             fence=0,
             row_version=0,
+            granted_capability=granted,
             **job_overrides,
         )
         session.add(job)

@@ -109,6 +109,7 @@ class ExecutionStep(Base):
     execution_status: Mapped[str | None] = mapped_column(Text, nullable=True)
     gate_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     tool_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    achieved_capability: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_execution_steps"),
@@ -127,6 +128,10 @@ class ExecutionStep(Base):
         CheckConstraint(
             "execution_status IN ('success','partial','timeout','cancelled','error')",
             name="execution_status",
+        ),
+        CheckConstraint(
+            "achieved_capability IN ('none','passive','active')",
+            name="achieved_capability",
         ),
         Index("ix_execution_steps_assessment_state", "assessment_id", "state"),
         Index("ix_execution_steps_scan_job", "scan_job_id"),

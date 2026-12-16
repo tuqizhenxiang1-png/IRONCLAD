@@ -67,6 +67,7 @@ def test_scan_jobs_columns() -> None:
         "assessment_id", "step_count", "chain_head_hash", "chain_length",
         "cost_budget", "cost_used", "cost_used_estimated", "cost_reserved",
         "cost_reserved_fence", "cost_reservation_id", "cost_reservation_state",
+        "granted_capability",
     }
     assert set(_table(ScanJob).c.keys()) == expected
 
@@ -150,6 +151,7 @@ def test_scan_jobs_checks() -> None:
         "ck_scan_jobs_lease_nullity",
         "ck_scan_jobs_duration_non_negative",
         "ck_scan_jobs_finished_after_started",
+        "ck_scan_jobs_granted_capability",
     }
     assert expected <= set(checks)
 
