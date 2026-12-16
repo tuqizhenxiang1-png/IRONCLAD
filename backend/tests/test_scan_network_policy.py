@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 
+import httpx
 import pytest
 
 from app.services import http_scan
@@ -54,7 +55,7 @@ class StubJob:
 class StubResponse:
     def __init__(self, status_code: int, headers: dict[str, str]) -> None:
         self.status_code = status_code
-        self.headers = headers
+        self.headers = httpx.Headers(headers)
 
     async def aiter_bytes(self):
         yield b"ok"
