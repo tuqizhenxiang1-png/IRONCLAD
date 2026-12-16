@@ -49,6 +49,24 @@ ACTORS: Final[frozenset[str]] = frozenset(m.value for m in ScanJobActor)
 GATE_REJECTION_REASONS: Final[frozenset[str]] = frozenset(
     m.value for m in Reason if m is not Reason.OK
 )
+FINDING_VERDICTS: Final[frozenset[str]] = frozenset(
+    {"confirmed", "potential", "inconclusive"}
+)
+FINDING_REASON_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "OK",
+        "EVIDENCE_MISMATCH",
+        "EVIDENCE_INTEGRITY",
+        "STEP_UNRESOLVED",
+        "TOOL_UNKNOWN",
+        "GATE_PENDING",
+        "GATE_REJECTED",
+        "STATUS_INCOMPLETE",
+        "CAPABILITY_UNKNOWN",
+        "CAPABILITY_SHORT",
+        "REFERENCE_MISSING",
+    }
+)
 
 _WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
@@ -172,6 +190,17 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
         "kind": _short_string,
         "content_sha256": _sha256_hex,
         "is_masked": _bool,
+    },
+    "finding_evaluated": {
+        "finding_id": _short_string,
+        "assessment_id": _short_string,
+        "execution_step_id": _short_string,
+        "tool_id": _short_string,
+        "verdict": _enum(FINDING_VERDICTS),
+        "reason_code": _enum(FINDING_REASON_CODES),
+        "evidence_count": _int_range(1, 10_000),
+        "linked_evidence_count": _int_range(0, 10_000),
+        "reference_count": _int_range(0, 10_000),
     },
 }
 
