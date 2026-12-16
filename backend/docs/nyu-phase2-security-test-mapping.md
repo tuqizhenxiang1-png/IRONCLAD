@@ -64,7 +64,7 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 | 項目 | §12 | 理由 |
 |---|---|---|
 | サーキットブレーカー（連続拒否・重複 `proposal_hash`・5xx/429 連発） | 12.1 | Orchestrator が未実装 |
-| Evidence の機密マスキング・SHA-256・追記制約 | 12.1 | `evidence_service` が未実装 |
+| Evidence の機密マスキング・SHA-256・追記制約 | 12.1 | **充足**。`evidence_masking`（96 件）と `evidence_service`（30 件）で実装・検証。追記制約は GRANT で UPDATE/DELETE 不付与 |
 | `Confirmed` 決定論的 4 条件検証と `Potential`／`Inconclusive` 降格 | 12.1 | `finding_service` が未実装 |
 | 決定論的 CVSS と Historical 層の未確認採用防止 | 12.1 | `risk_service`・3 層 KB が未実装 |
 | Mock LLM からの完全 1 サイクル | 12.2 | `mock_ai`・`orchestrator` が未実装 |
@@ -86,7 +86,7 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 |---|---|
 | 受付検証 → Claim → 分析 → 計画の上流 | Mock AI・Orchestrator が未実装。`assessments` はテーブル・RLS・作成 API・Job への予算引き継ぎまで実装済みで、Assessment からの起動フローが未結線。Stage 3〜7 は Dispatcher 以降を先行実装しており、上流が無い |
 | 独立 Gate からの `ActionTicket` 発行を経た実行 | Ticket 発行・検証は実装済みだが、Orchestrator からの発行経路が未結線 |
-| Evidence 保全と決定論的 Finding 検証 | いずれも未実装 |
+| 決定論的 Finding 検証 | `finding_service` が未実装（Evidence 保全は 9a・9b で実装済み） |
 | 再計画／承認中断・再開／安全終了 | 未実装 |
 | 拒否アクションの実通信 0% の網羅的測定 | 個別テストでは 0 回を確認済みだが、シナリオ網羅の測定は未実施 |
 
@@ -102,6 +102,8 @@ Stage 3〜7 で実装した範囲は §13 Phase 2〜3 の**一部の先取り**�
 - A-2 検証: 5 passed / A-1a 検証: 14 passed / A-1b 検証: 15 passed（スコープ限定）
 - 直接呼び出し退行確認: 25 passed
 - §12.3 罠追加検証（メタデータ IP・ループバック・`/admin`）: `test_http_scan.py` 48 passed（+7）、`test_scan_network_policy.py` 3 passed、`pytest -m network` 11 passed（T13a/b/c 追加、+3）。全体スイートは未実行
+- 9a 検証: 17 ケース / 9b 検証: 6 件 / スタブ修正: 3 passed
+- マイルストーン全体スイート: 1057 passed / 0 failed、`network` 11 passed
 
 ## 9. 更新履歴
 
@@ -110,3 +112,4 @@ Stage 3〜7 で実装した範囲は §13 Phase 2〜3 の**一部の先取り**�
 | 2026-12-15 | 初版。Stage 7 完了時点の対応表を作成 |
 | 2026-12-16 | A-2・A-1a・A-1b を反映。§5 を追加し、§7 の記述を更新 |
 | 2026-12-16 | §4 の 302 メタデータ／ループバック誘導および未許可ディレクトリ到達を「実装・通過」へ更新（ホスト +7、ラボ T13a/b/c +3） |
+| 2026-12-16 | 9a・9b を反映。Evidence 保全を充足へ、Finding 検証のみ未達として残す |
