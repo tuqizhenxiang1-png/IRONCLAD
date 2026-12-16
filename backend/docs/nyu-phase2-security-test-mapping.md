@@ -49,7 +49,15 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 | 不正 Tool ID／期限切れ Ticket | 実装・通過 | §3 |
 | アブレーション・モデル 3 区分比較（§11.1 の全 8 指標自動集計） | 未実装 | §13 Phase 5 相当。`execution_steps`・`findings`・`evidences` からの指標集計が未実装 |
 
-## 5. 未達: §12.1／§12.2 の未実装項目
+## 5. 実装済み: §12 の要求外・前提整備
+
+| 機能 | コミット | 内容 |
+|---|---|---|
+| `POST /assessments` | `0bc04de` | Assessment 作成。`budget.cost` を厳格検証し、未知キーは保持。`organization_id` はサーバー側、`state` 等は DB 既定 |
+| `GET /admin/jobs/{job_id}/chain` | `521ffcc` | 監査チェーン検証の呼び出し口。読み取り専用、不存在・他組織は 404 |
+| Assessment 予算の Job への引き継ぎ | `623995e` | Job 作成時に `cost_budget` へスナップショット。未指定は従来どおり 100 |
+
+## 6. 未達: §12.1／§12.2 の未実装項目
 
 単体（12.1）・統合（12.2）で原典が要求する項目のうち、未実装のものを挙げる。
 
@@ -65,7 +73,7 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 | Execution Layer が DB 接続不可であることの検証 | 12.2 | 未検証 |
 | 既存 IRONCLAD 全統合テストの無破壊確認 | 12.2 | **充足**（867 passed で確認済み） |
 
-## 6. 未達: §13 Phase 3 の完了条件
+## 7. 未達: §13 Phase 3 の完了条件
 
 原典の完了条件は次のとおり。
 
@@ -76,7 +84,7 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 
 | 未達項目 | 理由 |
 |---|---|
-| 受付検証 → Claim → 分析 → 計画の上流 | Mock AI・Orchestrator が未実装。`assessments` はテーブル作成・RLS 済みで、作成 API とサービス層が未実装。Stage 3〜7 は Dispatcher 以降を先行実装しており、上流が無い |
+| 受付検証 → Claim → 分析 → 計画の上流 | Mock AI・Orchestrator が未実装。`assessments` はテーブル・RLS・作成 API・Job への予算引き継ぎまで実装済みで、Assessment からの起動フローが未結線。Stage 3〜7 は Dispatcher 以降を先行実装しており、上流が無い |
 | 独立 Gate からの `ActionTicket` 発行を経た実行 | Ticket 発行・検証は実装済みだが、Orchestrator からの発行経路が未結線 |
 | Evidence 保全と決定論的 Finding 検証 | いずれも未実装 |
 | 再計画／承認中断・再開／安全終了 | 未実装 |
@@ -84,16 +92,19 @@ NYU 設計書 v0.2 の §12（攻撃シナリオ・テスト方針）および �
 
 Stage 3〜7 で実装した範囲は §13 Phase 2〜3 の**一部の先取り**であり、Phase 3 の完了条件そのものを満たすものではない。
 
-## 7. 検証実績
+## 8. 検証実績
 
 - `pytest -m network`: 8 passed（T9〜T14 および既存 2 件）
 - 既定スイート `python -m pytest`: 867 passed, 8 deselected, 1 warning
 - `alembic check`: 差分なし / `alembic current`: `y9e5f8a2b7c1 (head)`
 - ラボ破棄後: 残存コンテナ 0、残存ネットワーク 0、`global_control.stopped = false`
 - Stage 7 コミット: `a84c194`（10 ファイル、push 未実施）
+- A-2 検証: 5 passed / A-1a 検証: 14 passed / A-1b 検証: 15 passed（スコープ限定）
+- 直接呼び出し退行確認: 25 passed
 
-## 8. 更新履歴
+## 9. 更新履歴
 
 | 日付 | 内容 |
 |---|---|
 | 2026-12-15 | 初版。Stage 7 完了時点の対応表を作成 |
+| 2026-12-16 | A-2・A-1a・A-1b を反映。§5 を追加し、§7 の記述を更新 |
