@@ -20,7 +20,7 @@ import socket
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -39,6 +39,7 @@ from app.services.errors import (
     ScanJobServiceError,
     ScopeViolationError,
 )
+from app.services.evidence_service import record_evidence
 from app.services.ip_gate import resolve_addresses, verify_resolved_ips
 from app.services.reaper import REAPER_BATCH_LIMIT, fail_stale_queued, reap_expired_job
 from app.services.scan_job_service import (
@@ -88,6 +89,21 @@ def _completed_metadata(outcome: http_scan.ScanOutcome) -> dict[str, object]:
         metadata["bytes_read"] = outcome.bytes_read
         metadata["hops"] = outcome.hops
     return metadata
+
+
+def _evidence_payload(outcome: http_scan.ScanOutcome) -> dict[str, Any]:
+    """証拠として保存する最終レスポンスの要約。"""
+    return {
+        "status_code": outcome.status_code,
+        "final_url": outcome.final_url,
+        "hops": outcome.hops,
+        "elapsed_ms": outcome.elapsed_ms,
+        "bytes_read": outcome.bytes_read,
+        "response_headers": outcome.response_headers,
+        "response_body": outcome.response_body,
+        "response_body_encoding": outcome.response_body_encoding,
+        "response_truncated": outcome.response_truncated,
+    }
 
 
 class Worker:
@@ -158,24 +174,43 @@ class Worker:
         planned_url_count: int | None = None,
         processed_url_count: int | None = None,
         unreached_url_count: int | None = None,
+        evidence: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        commit: bool = True,
     ) -> None:
+        """ジョブを状態遷移させる。
+
+        `commit=False` のときは呼び出し側（本メソッド）が `session.commit()` する。
+        `evidence` は遷移前に同一トランザクションで実行され、失敗時はロールバック
+        されて例外が伝播する（`assessment_id` 付きジョブは証拠が取れなければ
+        成功しない契約）。
+        """
         async with AsyncSession(self._engine, expire_on_commit=False) as session:
-            await transition_job(
-                session,
-                job_id=job_id,
-                expected_status=from_status,
-                new_status=to_status,
-                actor="worker",
-                expected_fence=fence,
-                event_type=event_type,
-                lease_owner=self._worker_id,
-                progress=progress,
-                error_code=error_code,
-                metadata=metadata,
-                planned_url_count=planned_url_count,
-                processed_url_count=processed_url_count,
-                unreached_url_count=unreached_url_count,
-            )
+            try:
+                if evidence is not None:
+                    await evidence(session)
+                await transition_job(
+                    session,
+                    job_id=job_id,
+                    expected_status=from_status,
+                    new_status=to_status,
+                    actor="worker",
+                    expected_fence=fence,
+                    event_type=event_type,
+                    lease_owner=self._worker_id,
+                    progress=progress,
+                    error_code=error_code,
+                    metadata=metadata,
+                    planned_url_count=planned_url_count,
+                    processed_url_count=processed_url_count,
+                    unreached_url_count=unreached_url_count,
+                    commit=commit,
+                )
+                if not commit:
+                    await session.commit()
+            except BaseException:
+                if not commit:
+                    await session.rollback()
+                raise
 
     async def _is_cancelling(self, job_id: uuid.UUID, fence: int) -> bool:
         """自 Worker が保持するリース上で cancelling へ遷移済みか確認する。"""
@@ -349,6 +384,23 @@ class Worker:
             )
             return
 
+        assessment_id = job.assessment_id
+        hook: Callable[[AsyncSession], Awaitable[None]] | None = None
+        if assessment_id is not None and outcome.status_code is not None:
+
+            async def _record(session: AsyncSession) -> None:
+                await record_evidence(
+                    session,
+                    assessment_id=assessment_id,
+                    kind="http_response",
+                    source="http_adapter",
+                    payload=_evidence_payload(outcome),
+                    scan_job_id=job_id,
+                    fence=fence,
+                )
+
+            hook = _record
+
         try:
             await self._transition(
                 job_id,
@@ -361,6 +413,8 @@ class Worker:
                 planned_url_count=processed,
                 processed_url_count=processed,
                 unreached_url_count=0,
+                evidence=hook,
+                commit=False,
             )
         except InvalidTransitionError:
             if not await self._is_cancelling(job_id, fence):
@@ -376,6 +430,8 @@ class Worker:
                 planned_url_count=processed,
                 processed_url_count=processed,
                 unreached_url_count=0,
+                evidence=hook,
+                commit=False,
             )
 
     async def _fail_safely(

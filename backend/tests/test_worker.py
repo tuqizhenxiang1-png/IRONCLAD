@@ -671,3 +671,383 @@ def test_worker_completes_when_cancel_arrives_after_scan_finished() -> None:
                 await purge_host(owner, host)
 
     run_pg(scenario)
+
+
+# --- evidence wiring (Stage 9b) ---
+
+
+async def _create_assessment_for_host(owner: AsyncSession, host: str) -> uuid.UUID:
+    from app.services.assessment_service import create_assessment
+    from tests.conftest import build_scope
+
+    org_id = get_settings().organization_id
+    assert org_id is not None
+    assessment = await create_assessment(
+        owner,
+        organization_id=org_id,
+        owner_id=uuid.uuid4(),
+        target_url=f"https://{host}/",
+        mode="validate",
+        autonomy_level="Lv1",
+        scope=build_scope(host).to_json_dict(),
+        budget={"cost": 100},
+        commit=False,
+    )
+    return assessment.id
+
+
+async def _cleanup_with_assessment(host: str, assessment_id: uuid.UUID | None) -> None:
+    async with pg_session() as owner:
+        if assessment_id is not None:
+            await owner.execute(
+                text("DELETE FROM evidences WHERE assessment_id = :aid"),
+                {"aid": assessment_id},
+            )
+        await purge_host(owner, host)
+        if assessment_id is not None:
+            await owner.execute(
+                text("DELETE FROM assessments WHERE id = :aid"),
+                {"aid": assessment_id},
+            )
+        await owner.commit()
+
+
+@pytest.mark.integration
+def test_worker_records_evidence_when_assessment_linked() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                await owner.commit()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=12,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="hello world!",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                )
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                ev_rows = (
+                    await owner.execute(
+                        text(
+                            "SELECT kind, source, masked_content, scan_job_id "
+                            "FROM evidences WHERE assessment_id = :aid"
+                        ),
+                        {"aid": aid},
+                    )
+                ).all()
+                assert len(ev_rows) == 1
+                kind, source, masked_content, scan_job_id = ev_rows[0]
+                assert kind == "http_response"
+                assert source == "http_adapter"
+                assert scan_job_id == job.id
+                assert masked_content["response_body"] == "hello world!"
+                assert masked_content["status_code"] == 200
+                assert masked_content["bytes_read"] == 12
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_skips_evidence_when_assessment_id_is_null() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                events = await _events(owner, job.id)
+                assert "scan_completed" in events
+                assert "evidence_recorded" not in events
+                ev_count = (
+                    await owner.execute(
+                        text("SELECT count(*) FROM evidences WHERE scan_job_id = :jid"),
+                        {"jid": job.id},
+                    )
+                ).scalar_one()
+                assert ev_count == 0
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_skips_evidence_when_status_code_is_none() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                await owner.commit()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                return _outcome(j, progress=0, status_code=None, hops=0, bytes_read=0)
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                ev_count = (
+                    await owner.execute(
+                        text("SELECT count(*) FROM evidences WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                ).scalar_one()
+                assert ev_count == 0
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_fails_job_when_evidence_recording_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _host()
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("evidence write failed")
+
+    monkeypatch.setattr(worker_module, "record_evidence", _boom)
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "failed"
+                assert row.error_code == "SCANNER_ERROR"
+                ev_count = (
+                    await owner.execute(
+                        text("SELECT count(*) FROM evidences WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                ).scalar_one()
+                assert ev_count == 0
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_evidence_recorded_precedes_scan_completed_in_event_seq() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                await owner.commit()
+
+            engine = _engine()
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=_fast_scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                rows = (
+                    await owner.execute(
+                        text(
+                            "SELECT event_type, event_seq FROM scan_job_events "
+                            "WHERE job_id = :jid ORDER BY event_seq ASC"
+                        ),
+                        {"jid": job.id},
+                    )
+                ).all()
+                by_type = {event_type: seq for event_type, seq in rows}
+                assert "evidence_recorded" in by_type
+                assert "scan_completed" in by_type
+                assert by_type["evidence_recorded"] < by_type["scan_completed"]
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_cancelling_race_records_single_evidence() -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_queued_job(owner, host=host, oldest=True)
+                await owner.execute(
+                    text("UPDATE scan_jobs SET assessment_id = :aid WHERE id = :jid"),
+                    {"aid": aid, "jid": job.id},
+                )
+                await owner.commit()
+
+            engine = _engine()
+
+            async def scan(j, scope, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                async with AsyncSession(engine) as session:
+                    await request_cancel(session, job_id=j.id)
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=4,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="race",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                )
+
+            try:
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=scan,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                assert await worker.run_once() is True
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+                ev_count = (
+                    await owner.execute(
+                        text("SELECT count(*) FROM evidences WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                ).scalar_one()
+                assert ev_count == 1
+                ev_event_count = (
+                    await owner.execute(
+                        text(
+                            "SELECT count(*) FROM scan_job_events "
+                            "WHERE job_id = :jid AND event_type = 'evidence_recorded'"
+                        ),
+                        {"jid": job.id},
+                    )
+                ).scalar_one()
+                assert ev_event_count == 1
+        finally:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
