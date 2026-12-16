@@ -100,6 +100,7 @@ class ScanEventType(StrEnum):
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_DECIDED = "approval_decided"
     CIRCUIT_BREAKER_TRIPPED = "circuit_breaker_tripped"
+    EVIDENCE_RECORDED = "evidence_recorded"
 
 
 class ScanJobActor(StrEnum):
@@ -390,7 +391,7 @@ class ScanJobEvent(Base):
             "'scan_failed','lease_acquired','lease_renewed','lease_expired',"
             "'lease_invalidated','host_quarantined','host_quarantine_released',"
             "'gate_rejected','approval_requested','approval_decided',"
-            "'circuit_breaker_tripped')",
+            "'circuit_breaker_tripped','evidence_recorded')",
             name="scan_event_type",
         ),
         CheckConstraint(

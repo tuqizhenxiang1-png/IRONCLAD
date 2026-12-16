@@ -52,6 +52,7 @@ GATE_REJECTION_REASONS: Final[frozenset[str]] = frozenset(
 
 _WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+_SHA256_HEX: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 
 Checker = Callable[[Any, str], None]
 
@@ -111,6 +112,16 @@ def _int_range(low: int, high: int) -> Checker:
     return check
 
 
+def _bool(value: Any, key: str) -> None:
+    if not isinstance(value, bool):
+        raise InvalidEventMetadataError(f"{key} must be bool")
+
+
+def _sha256_hex(value: Any, key: str) -> None:
+    if not isinstance(value, str) or not _SHA256_HEX.match(value):
+        raise InvalidEventMetadataError(f"{key} must be 64-char lowercase hex")
+
+
 _PROGRESS = _int_range(0, 100)
 _STATUS_CODE = _int_range(100, 599)
 _BYTES = _int_range(0, 1_000_000_000)
@@ -155,6 +166,12 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "gate_rejected": {
         "tool_id": _short_string,
         "reason": _enum(GATE_REJECTION_REASONS),
+    },
+    "evidence_recorded": {
+        "evidence_id": _short_string,
+        "kind": _short_string,
+        "content_sha256": _sha256_hex,
+        "is_masked": _bool,
     },
 }
 

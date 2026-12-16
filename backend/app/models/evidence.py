@@ -64,6 +64,9 @@ class Evidence(Base):
     content_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     storage_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     observed_at: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=False)
+    integrity_meta: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     created_at: Mapped[Any] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
