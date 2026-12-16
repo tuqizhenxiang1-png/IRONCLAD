@@ -34,7 +34,11 @@ from app.services.errors import (
     TargetResolutionError,
 )
 from app.services.ip_gate import resolve_addresses
-from app.services.scan_job_service import create_job, request_cancel
+from app.services.scan_job_service import (
+    AssessmentNotFoundError,
+    create_job,
+    request_cancel,
+)
 from app.services.scope_snapshot import ScopeSnapshot
 from app.services.start_gate import start_gate
 
@@ -61,6 +65,7 @@ class JobCreateRequest(BaseModel):
     target_url: str = Field(min_length=1, max_length=2048)
     profile: Literal["light", "standard", "deep"] = "light"
     scope: ScopeSnapshot
+    assessment_id: uuid.UUID | None = None
 
 
 class JobCreatedResponse(BaseModel):
@@ -113,9 +118,15 @@ async def create_scan_job(
                 scope=payload.scope,
                 profile=payload.profile,
                 organization_id=organization_id,
+                assessment_id=payload.assessment_id,
                 request_id=getattr(request.state, "request_id", None),
                 commit=False,
             )
+        except AssessmentNotFoundError as exc:
+            await session.rollback()
+            raise ApiError(
+                status.HTTP_404_NOT_FOUND, "assessment_not_found"
+            ) from exc
         except HostQuarantinedError as exc:
             await session.rollback()
             raise ApiError(_HTTP_CONFLICT, "host_quarantined") from exc

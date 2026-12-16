@@ -18,7 +18,8 @@ from app.main import create_app
 from app.models.scan_host_quarantine import QuarantineReason
 from app.models.scan_job import ScanJobEvent
 from app.services import scan_job_service as service_module
-from tests.conftest import pg_session, purge_host, run_pg
+from app.services.assessment_service import create_assessment
+from tests.conftest import build_scope, pg_session, purge_host, run_pg
 
 
 def _host() -> str:
@@ -273,5 +274,186 @@ def test_create_job_returns_503_on_lock_timeout(
                     {"h": host},
                 )
             ).scalar_one() == 0
+
+    run_pg(scenario)
+
+
+# --- A-1b: POST /jobs の assessment_id と cost_budget 取り込み ---
+
+
+async def _purge_assessment_host(host: str) -> None:
+    async with pg_session() as owner:
+        await owner.execute(
+            text("DELETE FROM assessments WHERE target_url = :u"),
+            {"u": f"https://{host}/"},
+        )
+        await owner.commit()
+
+
+@pytest.mark.integration
+def test_create_job_with_assessment_id_copies_cost_budget(
+    client: TestClient,
+) -> None:
+    host = _host()
+    own_org = get_settings().organization_id
+    assert own_org is not None
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                assessment = await create_assessment(
+                    owner,
+                    organization_id=own_org,
+                    owner_id=uuid.uuid4(),
+                    target_url=f"https://{host}/",
+                    mode="validate",
+                    autonomy_level="Lv1",
+                    scope=build_scope(host).to_json_dict(),
+                    budget={"cost": 42},
+                    commit=True,
+                )
+
+            response = client.post(
+                "/jobs", json=_payload(host, assessment_id=str(assessment.id))
+            )
+            assert response.status_code == 201, response.text
+            job_id = response.json()["id"]
+
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT assessment_id, cost_budget "
+                            "FROM scan_jobs WHERE id = :id"
+                        ),
+                        {"id": job_id},
+                    )
+                ).one()
+            assert row[0] == assessment.id
+            assert row[1] == 42
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment_host(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_with_missing_assessment_returns_404(
+    client: TestClient,
+) -> None:
+    host = _host()
+    response = client.post(
+        "/jobs", json=_payload(host, assessment_id=str(uuid.uuid4()))
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "assessment_not_found"
+
+
+@pytest.mark.integration
+def test_create_job_with_other_org_assessment_returns_404(
+    client: TestClient,
+) -> None:
+    host = _host()
+    other_org = uuid.uuid4()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                assessment = await create_assessment(
+                    owner,
+                    organization_id=other_org,
+                    owner_id=uuid.uuid4(),
+                    target_url=f"https://{host}/",
+                    mode="validate",
+                    autonomy_level="Lv1",
+                    scope=build_scope(host).to_json_dict(),
+                    budget={"cost": 50},
+                    commit=True,
+                )
+
+            response = client.post(
+                "/jobs", json=_payload(host, assessment_id=str(assessment.id))
+            )
+            assert response.status_code == 404
+            assert response.json()["error"]["code"] == "assessment_not_found"
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment_host(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_without_assessment_id_defaults_cost_budget_to_100(
+    client: TestClient,
+) -> None:
+    host = _host()
+
+    async def scenario() -> None:
+        try:
+            response = client.post("/jobs", json=_payload(host))
+            assert response.status_code == 201, response.text
+            job_id = response.json()["id"]
+
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT assessment_id, cost_budget "
+                            "FROM scan_jobs WHERE id = :id"
+                        ),
+                        {"id": job_id},
+                    )
+                ).one()
+            assert row[0] is None
+            assert row[1] == 100
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_response_keys_unchanged_with_assessment_id(
+    client: TestClient,
+) -> None:
+    host = _host()
+    own_org = get_settings().organization_id
+    assert own_org is not None
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                assessment = await create_assessment(
+                    owner,
+                    organization_id=own_org,
+                    owner_id=uuid.uuid4(),
+                    target_url=f"https://{host}/",
+                    mode="validate",
+                    autonomy_level="Lv1",
+                    scope=build_scope(host).to_json_dict(),
+                    budget={"cost": 25},
+                    commit=True,
+                )
+
+            response = client.post(
+                "/jobs", json=_payload(host, assessment_id=str(assessment.id))
+            )
+            assert response.status_code == 201, response.text
+            assert set(response.json().keys()) == {
+                "id",
+                "status",
+                "target_url",
+                "target_host",
+            }
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment_host(host)
 
     run_pg(scenario)

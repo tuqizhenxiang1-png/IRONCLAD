@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 import uuid
 from typing import Any, Final
@@ -21,6 +22,7 @@ from typing import Any, Final
 from sqlalchemy import BigInteger, Float, and_, case, cast, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.assessment import Assessment
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import (
     ScanErrorCode,
@@ -44,11 +46,22 @@ from app.services.errors import (
     TransactionBoundaryError,
 )
 from app.services import cost_control
+from app.services.cost_budget import (
+    SOURCE_ASSESSMENT,
+    resolve_cost_budget,
+)
 from app.services.event_metadata import ALLOWED_STAGES, validate_metadata
 from app.services.event_service import append_event
 from app.services.host_lock import acquire_host_lock
 from app.services.scope_snapshot import ScopeSnapshot
 from app.services.target_normalizer import normalize_host, normalize_target
+
+logger = logging.getLogger(__name__)
+
+
+class AssessmentNotFoundError(Exception):
+    """指定された Assessment が存在しない、または参照不可（他組織を含む）。"""
+
 
 VALID_PROFILES: Final[frozenset[str]] = frozenset({"light", "standard", "deep"})
 TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
@@ -227,6 +240,7 @@ async def create_job(
     profile: str,
     owner_id: uuid.UUID | None = None,
     organization_id: uuid.UUID | None = None,
+    assessment_id: uuid.UUID | None = None,
     request_id: str | None = None,
     commit: bool | None = None,
 ) -> ScanJob:
@@ -239,6 +253,31 @@ async def create_job(
 
     owns = _resolve_commit(session, commit)
     try:
+        job_overrides: dict[str, object] = {}
+        if assessment_id is not None:
+            stored_budget = await session.scalar(
+                select(Assessment.budget).where(Assessment.id == assessment_id)
+            )
+            if stored_budget is None:
+                raise AssessmentNotFoundError(str(assessment_id))
+            cost_budget, budget_source, was_clamped = resolve_cost_budget(
+                stored_budget
+            )
+            if budget_source != SOURCE_ASSESSMENT:
+                logger.info(
+                    "assessment %s budget fell back to default", assessment_id
+                )
+            if was_clamped:
+                logger.warning(
+                    "assessment %s budget clamped to %s",
+                    assessment_id,
+                    cost_budget,
+                )
+            job_overrides = {
+                "assessment_id": assessment_id,
+                "cost_budget": cost_budget,
+            }
+
         await acquire_host_lock(session, target.target_host)
 
         quarantined = (
@@ -266,6 +305,7 @@ async def create_job(
             scope_version=1,
             fence=0,
             row_version=0,
+            **job_overrides,
         )
         session.add(job)
         await session.flush()
@@ -287,6 +327,7 @@ async def create_job(
         )
         await session.flush()
 
+        await session.refresh(job)
         if owns:
             await session.commit()
     except BaseException:
@@ -294,7 +335,6 @@ async def create_job(
             await session.rollback()
         raise
 
-    await session.refresh(job)
     return job
 
 

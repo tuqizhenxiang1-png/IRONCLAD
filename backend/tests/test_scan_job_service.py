@@ -10,9 +10,13 @@ from typing import Any
 import pytest
 from sqlalchemy import select, text
 
+from app.core.config import get_settings
+from app.core.org_context import set_org_context
+from app.models.assessment import Assessment
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
 from app.services import event_service, scan_job_service
+from app.services.assessment_service import create_assessment
 from app.services.errors import (
     FenceMismatchError,
     HostLockTimeoutError,
@@ -31,6 +35,7 @@ from app.services.errors import (
     TransactionBoundaryError,
 )
 from app.services.scan_job_service import (
+    AssessmentNotFoundError,
     claim_next_job,
     create_job,
     renew_lease,
@@ -41,10 +46,12 @@ from app.services.scan_job_service import (
 from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
 from app.services.target_normalizer import normalize_host
 from tests.conftest import (
+    build_scope,
     create_queued_job,
     new_host,
     pg_session,
     purge_host,
+    role_session,
     run_pg,
 )
 
@@ -2305,5 +2312,315 @@ def test_update_progress_keeps_caller_transaction() -> None:
             assert session.in_transaction() is True
             await session.rollback()
             assert session.in_transaction() is False
+
+    run_pg(scenario)
+
+
+# --- A-1b: Assessment.budget.cost の create_job 取り込み ---
+
+
+async def _assessment(
+    session: Any,
+    host: str,
+    cost: Any,
+    *,
+    organization_id: uuid.UUID | None = None,
+) -> Assessment:
+    org_id = get_settings().organization_id if organization_id is None else organization_id
+    assert org_id is not None
+    return await create_assessment(
+        session,
+        organization_id=org_id,
+        owner_id=uuid.uuid4(),
+        target_url=f"https://{host}/",
+        mode="validate",
+        autonomy_level="Lv1",
+        scope=build_scope(host).to_json_dict(),
+        budget=cost if isinstance(cost, dict) else {"cost": cost},
+        commit=False,
+    )
+
+
+async def _raw_assessment(
+    session: Any,
+    host: str,
+    budget: dict[str, Any],
+    *,
+    organization_id: uuid.UUID | None = None,
+) -> Assessment:
+    """create_assessment の検証を通らない旧形式・境界 budget を直接挿入する。"""
+    org_id = get_settings().organization_id if organization_id is None else organization_id
+    assert org_id is not None
+    row = Assessment(
+        organization_id=org_id,
+        owner_id=uuid.uuid4(),
+        target_url=f"https://{host}/",
+        mode="validate",
+        autonomy_level="Lv1",
+        scope=build_scope(host).to_json_dict(),
+        budget=budget,
+        updated_at=datetime.now(timezone.utc),
+    )
+    session.add(row)
+    await session.flush()
+    await session.refresh(row)
+    return row
+
+
+async def _purge_assessment(host: str) -> None:
+    async with pg_session() as owner:
+        await owner.execute(
+            text("DELETE FROM assessments WHERE target_url = :u"),
+            {"u": f"https://{host}/"},
+        )
+        await owner.commit()
+
+
+@pytest.mark.integration
+def test_create_job_copies_cost_budget_from_assessment() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                assessment = await _assessment(session, host, 100)
+                job = await create_job(
+                    session,
+                    **_job_kwargs(host),
+                    assessment_id=assessment.id,
+                    commit=False,
+                )
+                await session.commit()
+                assert job.cost_budget == 100
+                assert job.assessment_id == assessment.id
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_accepts_assessment_cost_zero() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                assessment = await _assessment(session, host, 0)
+                job = await create_job(
+                    session,
+                    **_job_kwargs(host),
+                    assessment_id=assessment.id,
+                    commit=False,
+                )
+                await session.commit()
+                assert job.cost_budget == 0
+                assert job.assessment_id == assessment.id
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_falls_back_to_default_when_assessment_budget_empty() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                assessment = await _raw_assessment(session, host, {})
+                job = await create_job(
+                    session,
+                    **_job_kwargs(host),
+                    assessment_id=assessment.id,
+                    commit=False,
+                )
+                await session.commit()
+                assert job.cost_budget == 100
+                assert job.assessment_id == assessment.id
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_rounds_assessment_float_cost() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                assessment = await _raw_assessment(session, host, {"cost": 1.5})
+                job = await create_job(
+                    session,
+                    **_job_kwargs(host),
+                    assessment_id=assessment.id,
+                    commit=False,
+                )
+                await session.commit()
+                assert job.cost_budget == 2
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_clamps_negative_assessment_cost_to_zero() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                assessment = await _raw_assessment(session, host, {"cost": -1})
+                job = await create_job(
+                    session,
+                    **_job_kwargs(host),
+                    assessment_id=assessment.id,
+                    commit=False,
+                )
+                await session.commit()
+                assert job.cost_budget == 0
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_raises_when_assessment_not_found() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                with pytest.raises(AssessmentNotFoundError):
+                    await create_job(
+                        session,
+                        **_job_kwargs(host),
+                        assessment_id=uuid.uuid4(),
+                    )
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_raises_when_assessment_belongs_to_other_org() -> None:
+    host = new_host()
+    own_org = get_settings().organization_id
+    assert own_org is not None
+    other_org = uuid.uuid4()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as owner:
+                other = await _assessment(
+                    owner, host, 50, organization_id=other_org
+                )
+                await owner.commit()
+
+            async with role_session("app_web") as web:
+                await set_org_context(web, own_org)
+                with pytest.raises(AssessmentNotFoundError):
+                    await create_job(
+                        web,
+                        **_job_kwargs(host),
+                        organization_id=own_org,
+                        assessment_id=other.id,
+                        commit=False,
+                    )
+                await web.rollback()
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+            await _purge_assessment(host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_defaults_cost_budget_when_assessment_omitted() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                job = await create_job(
+                    session, **_job_kwargs(host), assessment_id=None
+                )
+                assert job.cost_budget == 100
+                assert job.assessment_id is None
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_does_not_acquire_host_lock_when_assessment_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = new_host()
+    lock_calls: list[str] = []
+    original_lock = scan_job_service.acquire_host_lock
+
+    async def spy_lock(session: Any, target_host: str, **kw: Any) -> None:
+        lock_calls.append(target_host)
+        await original_lock(session, target_host, **kw)
+
+    monkeypatch.setattr(scan_job_service, "acquire_host_lock", spy_lock)
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as holder:
+                await holder.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                    {"k": f"ironclad:host:{host}"},
+                )
+                async with pg_session() as session:
+                    with pytest.raises(AssessmentNotFoundError):
+                        await create_job(
+                            session,
+                            **_job_kwargs(host),
+                            assessment_id=uuid.uuid4(),
+                        )
+            assert lock_calls == []
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_create_job_existing_call_without_assessment_id_has_no_regression() -> None:
+    host = new_host()
+
+    async def scenario() -> None:
+        try:
+            async with pg_session() as session:
+                job = await create_job(session, **_job_kwargs(host))
+                assert job.status == "queued"
+                assert job.cost_budget == 100
+                assert job.assessment_id is None
+        finally:
+            async with pg_session() as owner:
+                await purge_host(owner, host)
 
     run_pg(scenario)
