@@ -1129,3 +1129,260 @@ def test_mock_allows_redirect_to_administrator_when_only_admin_excluded(
     assert outcome.status_code == 200
     assert outcome.hops == 2
     assert len(sent) == 2
+
+
+# --- response capture (Stage 9a) ---
+
+
+def _run_capture(
+    handler: Any,
+    scope: ScopeSnapshot,
+    *,
+    max_capture_bytes: int | Any = 65_536,
+    url: str = f"https://{HOST}/",
+) -> Any:
+    async def update(progress: int, stage: str) -> None:
+        return None
+
+    async def go() -> Any:
+        return await scan(
+            _job(url),
+            scope,
+            update,
+            asyncio.Event(),
+            transport=httpx.MockTransport(handler),
+            max_capture_bytes=max_capture_bytes,
+        )
+
+    return asyncio.run(go())
+
+
+def test_captures_final_response_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(
+            200, headers={"Content-Type": "application/json"}, content=b"{}"
+        ),
+        _scope(),
+    )
+
+    assert outcome.response_headers is not None
+    assert outcome.response_headers["content-type"] == ["application/json"]
+
+
+def test_captures_multiple_set_cookie_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(
+            200,
+            headers=[("Set-Cookie", "session=abc"), ("Set-Cookie", "token=xyz")],
+            content=b"ok",
+        ),
+        _scope(),
+    )
+
+    assert outcome.response_headers is not None
+    assert outcome.response_headers["set-cookie"] == ["session=abc", "token=xyz"]
+
+
+def test_captures_utf8_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, content="日本語".encode("utf-8")),
+        _scope(),
+    )
+
+    assert outcome.response_body == "日本語"
+    assert outcome.response_body_encoding == "utf-8"
+    assert outcome.response_truncated is False
+
+
+def test_empty_body_is_empty_string_not_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, content=b""),
+        _scope(),
+    )
+
+    assert outcome.response_body == ""
+    assert outcome.response_body_encoding == "utf-8"
+    assert outcome.response_truncated is False
+
+
+def test_binary_body_falls_back_to_base64(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    raw = bytes(range(256))
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, content=raw),
+        _scope(),
+    )
+
+    assert outcome.response_body_encoding == "base64"
+    assert outcome.response_body is not None
+    assert base64.b64decode(outcome.response_body) == raw
+    assert outcome.response_truncated is False
+
+
+def test_capture_truncates_at_limit_and_keeps_bytes_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, content=b"0123456789"),
+        _scope(
+            limits=ScopeLimits(
+                max_requests=10,
+                max_depth=2,
+                request_timeout_ms=5000,
+                total_timeout_ms=600_000,
+                max_response_bytes=100,
+            )
+        ),
+        max_capture_bytes=4,
+    )
+
+    assert outcome.response_body == "0123"
+    assert outcome.response_body_encoding == "utf-8"
+    assert outcome.response_truncated is True
+    assert outcome.bytes_read == 10
+
+
+def test_multibyte_cut_falls_back_to_base64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    _stub_resolver(monkeypatch, MOCK_IP)
+    raw = "あ".encode("utf-8") * 4  # 12 bytes; 4 バイト目は 2 文字目の途中
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, content=raw),
+        _scope(),
+        max_capture_bytes=4,
+    )
+
+    assert outcome.response_body_encoding == "base64"
+    assert outcome.response_body is not None
+    assert base64.b64decode(outcome.response_body) == raw[:4]
+    assert outcome.response_truncated is True
+
+
+def test_head_has_no_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    outcome = _run_capture(
+        lambda request: httpx.Response(200, headers={"X-Test": "1"}),
+        _scope(allowed_methods=["HEAD"]),
+    )
+
+    assert outcome.response_headers is not None
+    assert outcome.response_headers["x-test"] == ["1"]
+    assert outcome.response_body is None
+    assert outcome.response_body_encoding is None
+    assert outcome.response_truncated is False
+
+
+def test_redirect_keeps_only_final_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(
+                302,
+                headers={"location": "/final", "X-Hop": "first"},
+                content=b"redirecting",
+            )
+        return httpx.Response(
+            200,
+            headers={"X-Hop": "final"},
+            content=b"done",
+        )
+
+    outcome = _run_capture(handler, _scope())
+
+    assert outcome.hops == 2
+    assert outcome.response_headers is not None
+    assert outcome.response_headers["x-hop"] == ["final"]
+    assert outcome.response_body == "done"
+
+
+def test_default_capture_limit_is_65536() -> None:
+    import inspect
+
+    assert inspect.signature(scan).parameters["max_capture_bytes"].default == 65_536
+
+
+def test_zero_capture_limit_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    called = False
+
+    async def fail_resolver(host: str, port: int) -> list[str]:
+        nonlocal called
+        called = True
+        return [MOCK_IP]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", fail_resolver)
+
+    with pytest.raises(ValueError, match="max_capture_bytes"):
+        _run_capture(
+            lambda request: httpx.Response(200, content=b"ok"),
+            _scope(),
+            max_capture_bytes=0,
+        )
+
+    assert called is False
+
+
+@pytest.mark.parametrize("bad", [True, False, -1, 1.5, "100"])
+def test_invalid_capture_limit_raises(
+    monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    called = False
+
+    async def fail_resolver(host: str, port: int) -> list[str]:
+        nonlocal called
+        called = True
+        return [MOCK_IP]
+
+    monkeypatch.setattr(scan_module, "resolve_addresses", fail_resolver)
+
+    with pytest.raises(ValueError, match="max_capture_bytes"):
+        _run_capture(
+            lambda request: httpx.Response(200, content=b"ok"),
+            _scope(),
+            max_capture_bytes=bad,
+        )
+
+    assert called is False
+
+
+def test_max_response_bytes_still_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_resolver(monkeypatch, MOCK_IP)
+
+    with pytest.raises(ScanFailure) as excinfo:
+        _run_capture(
+            lambda request: httpx.Response(200, content=b"0123456789"),
+            _scope(
+                limits=ScopeLimits(
+                    max_requests=10,
+                    max_depth=2,
+                    request_timeout_ms=5000,
+                    total_timeout_ms=600_000,
+                    max_response_bytes=4,
+                )
+            ),
+            max_capture_bytes=65_536,
+        )
+
+    assert excinfo.value.code == "SCANNER_ERROR"

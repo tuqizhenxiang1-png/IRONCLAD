@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -66,6 +67,12 @@ class ScanOutcome:
     4. 通常完了: `progress == 99`。
 
     `bytes_read` は全ホップの累積で、リダイレクトごとに戻さない。
+
+    `response_headers` は最終レスポンスの生ヘッダ（キーは httpx 正規化の小文字）で、
+    同名は list に並ぶ。内側の dict と list は可変なので、呼び出し側は破壊的に変更しないこと。
+    `response_body` は先頭 `max_capture_bytes` バイトのみ。UTF-8 で復号できなければ
+    base64 化し `response_body_encoding` を `"base64"` にする。`response_truncated` は
+    打ち切りが起きたかを示す。
     """
 
     status_code: int | None
@@ -75,6 +82,10 @@ class ScanOutcome:
     final_url: str
     progress: int
     cost_units: int | None = None
+    response_headers: dict[str, list[str]] | None = None
+    response_body: str | None = None
+    response_body_encoding: str | None = None
+    response_truncated: bool = False
 
 
 def _authority(host: str) -> str:
@@ -105,6 +116,14 @@ def _check_deadline(deadline: float) -> None:
         raise ScanFailure("TIMEOUT", "total timeout exceeded")
 
 
+def _decode_body(raw: bytes) -> tuple[str, str]:
+    """本文を文字列化する。UTF-8 で復号できなければ base64 にする。"""
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return base64.b64encode(raw).decode("ascii"), "base64"
+
+
 def _outcome(
     *,
     status_code: int | None,
@@ -114,6 +133,10 @@ def _outcome(
     final_url: str,
     progress: int,
     cost_units: int | None = None,
+    response_headers: dict[str, list[str]] | None = None,
+    response_body: str | None = None,
+    response_body_encoding: str | None = None,
+    response_truncated: bool = False,
 ) -> ScanOutcome:
     return ScanOutcome(
         status_code=status_code,
@@ -123,6 +146,10 @@ def _outcome(
         final_url=final_url,
         progress=progress,
         cost_units=cost_units,
+        response_headers=response_headers,
+        response_body=response_body,
+        response_body_encoding=response_body_encoding,
+        response_truncated=response_truncated,
     )
 
 
@@ -133,8 +160,12 @@ async def scan(
     cancel: asyncio.Event,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    max_capture_bytes: int = 65_536,
 ) -> ScanOutcome:
     """1 対象を取得する。キャンセル時は送信を止め、その時点の結果を返す。"""
+    if type(max_capture_bytes) is not int or max_capture_bytes <= 0:
+        raise ValueError("max_capture_bytes must be a positive int")
+
     target = normalize_target(job.target_url)
     method = _select_method(scope)
     started = time.monotonic()
@@ -149,6 +180,10 @@ async def scan(
     status: int | None = None
     size = 0
     cancelled = False
+    last_headers: dict[str, list[str]] | None = None
+    last_body: str | None = None
+    last_encoding: str | None = None
+    last_truncated = False
 
     if cancel.is_set():
         return _outcome(
@@ -222,6 +257,10 @@ async def scan(
             persisted = progress
             hops += 1
             received = 0
+            hop_headers: dict[str, list[str]] = {}
+            body_parts: list[bytes] = []
+            captured = 0
+            truncated = False
             try:
                 async with client.stream(
                     method,
@@ -234,6 +273,8 @@ async def scan(
                 ) as response:
                     status = response.status_code
                     location = response.headers.get("location")
+                    for header_name, header_value in response.headers.multi_items():
+                        hop_headers.setdefault(header_name, []).append(header_value)
                     if method != "HEAD":
                         async for chunk in response.aiter_bytes():
                             size += len(chunk)
@@ -243,6 +284,12 @@ async def scan(
                                 raise ScanFailure(
                                     "SCANNER_ERROR", "max_response_bytes exceeded"
                                 )
+                            remaining = max_capture_bytes - captured
+                            if remaining > 0:
+                                body_parts.append(chunk[:remaining])
+                                captured += min(len(chunk), remaining)
+                            if len(chunk) > remaining:
+                                truncated = True
                             if cancel.is_set():
                                 cancelled = True
                                 break
@@ -250,6 +297,15 @@ async def scan(
                 raise ScanFailure("TIMEOUT", str(exc)) from exc
             except httpx.HTTPError as exc:
                 raise ScanFailure("TARGET_UNREACHABLE", str(exc)) from exc
+
+            last_headers = hop_headers
+            if method == "HEAD":
+                last_body = None
+                last_encoding = None
+                last_truncated = False
+            else:
+                last_body, last_encoding = _decode_body(b"".join(body_parts))
+                last_truncated = truncated
 
             # キャンセル後は update_progress を呼ばない（status は cancelling）
             if cancelled or cancel.is_set():
@@ -300,6 +356,10 @@ async def scan(
             final_url=url,
             progress=persisted,
             cost_units=0,
+            response_headers=last_headers,
+            response_body=last_body,
+            response_body_encoding=last_encoding,
+            response_truncated=last_truncated,
         )
 
     await update(95, "analyze")
@@ -312,6 +372,10 @@ async def scan(
             final_url=url,
             progress=persisted,
             cost_units=0,
+            response_headers=last_headers,
+            response_body=last_body,
+            response_body_encoding=last_encoding,
+            response_truncated=last_truncated,
         )
     persisted = 95
 
@@ -325,6 +389,10 @@ async def scan(
             final_url=url,
             progress=persisted,
             cost_units=0,
+            response_headers=last_headers,
+            response_body=last_body,
+            response_body_encoding=last_encoding,
+            response_truncated=last_truncated,
         )
     return _outcome(
         status_code=status,
@@ -334,4 +402,8 @@ async def scan(
         final_url=url,
         progress=99,
         cost_units=0,
+        response_headers=last_headers,
+        response_body=last_body,
+        response_body_encoding=last_encoding,
+        response_truncated=last_truncated,
     )
