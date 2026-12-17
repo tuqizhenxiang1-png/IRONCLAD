@@ -304,14 +304,14 @@ async def evaluate_finding(
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.EVIDENCE_MISMATCH
     elif not _integrity_ok(evidences):
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.EVIDENCE_INTEGRITY
-    elif achieved is None:
-        verdict, reason = FindingVerdict("inconclusive"), ReasonCode.CAPABILITY_UNKNOWN
     elif step.gate_decision == "rejected":
         verdict, reason = FindingVerdict("potential"), ReasonCode.GATE_REJECTED
     elif step.gate_decision != "allowed":
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.GATE_PENDING
     elif step.execution_status != "success":
         verdict, reason = FindingVerdict("inconclusive"), ReasonCode.STATUS_INCOMPLETE
+    elif achieved is None:
+        verdict, reason = FindingVerdict("inconclusive"), ReasonCode.CAPABILITY_UNKNOWN
     else:
         tool = await session.scalar(
             select(ToolRegistry).where(ToolRegistry.tool_id == step.tool_id)

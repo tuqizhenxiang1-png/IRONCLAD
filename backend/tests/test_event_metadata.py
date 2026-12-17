@@ -153,3 +153,57 @@ def test_scan_completed_allows_progress_only() -> None:
     assert "status_code" not in data
     assert "hops" not in data
     assert "bytes_read" not in data
+
+
+@pytest.mark.parametrize("reason", ["cost_limit", "step_limit", "replay", "stopped"])
+def test_gate_rejected_accepts_late_rejection_reasons(reason: str) -> None:
+    data = validate_metadata("gate_rejected", {"tool_id": "http_fetch", "reason": reason})
+    assert data["reason"] == reason
+
+
+def test_gate_rejected_rejects_approval_required_reason() -> None:
+    with pytest.raises(InvalidEventMetadataError, match="not in allowed"):
+        validate_metadata(
+            "gate_rejected",
+            {"tool_id": "http_fetch", "reason": "approval_required"},
+        )
+
+
+def test_approval_events_metadata() -> None:
+    req = validate_metadata(
+        "approval_requested",
+        {
+            "execution_step_id": "00000000-0000-0000-0000-000000000001",
+            "tool_id": "http_fetch",
+            "reason": "approval_required",
+        },
+    )
+    assert req["tool_id"] == "http_fetch"
+
+    approved = validate_metadata(
+        "approval_decided",
+        {
+            "execution_step_id": "00000000-0000-0000-0000-000000000001",
+            "decision": "approved",
+        },
+    )
+    assert approved["decision"] == "approved"
+
+    denied = validate_metadata(
+        "approval_decided",
+        {
+            "execution_step_id": "00000000-0000-0000-0000-000000000001",
+            "decision": "denied",
+            "error_code": "APPROVAL_DENIED",
+        },
+    )
+    assert denied["error_code"] == "APPROVAL_DENIED"
+
+    with pytest.raises(InvalidEventMetadataError, match="not in allowed"):
+        validate_metadata(
+            "approval_decided",
+            {
+                "execution_step_id": "00000000-0000-0000-0000-000000000001",
+                "decision": "maybe",
+            },
+        )

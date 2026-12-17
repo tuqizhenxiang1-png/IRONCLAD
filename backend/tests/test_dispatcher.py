@@ -13,12 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.execution import dispatcher as dispatcher_mod
-from app.execution.dispatcher import MAX_STEPS, Dispatcher
+from app.execution.dispatcher import MAX_STEPS, ApprovalRequired, Dispatcher
 from app.models.execution_step import ExecutionStep
 from app.models.scan_job import ScanJob, ScanJobEvent
 from app.models.ticket_consumption import TicketConsumption
 from app.services import stop_control, stop_gate
 from app.services import ticket as ticket_mod
+from app.services.approval_service import approve_step
 from app.services.assessment_service import create_assessment
 from app.services.http_scan import ScanFailure, ScanOutcome
 from app.services.scan_job_service import create_job
@@ -271,9 +272,13 @@ def test_no_comms_on_rejection(
             elif case == "replay":
                 assert step_count == 0
                 assert len(consumptions) == 1
+                assert len(rejections) == 1
+                assert rejections[0].event_metadata["reason"] == "replay"
             elif case == "step":
                 assert step_count == MAX_STEPS
                 assert len(consumptions) == 0
+                assert len(rejections) == 1
+                assert rejections[0].event_metadata["reason"] == "step_limit"
         finally:
             async with AsyncSession(engine) as session:
                 await _reset_control(session, stopped=False)
@@ -447,7 +452,7 @@ def test_dispatcher_records_rejected_step_without_bumping_step_count(case: str) 
 
 
 @pytest.mark.integration
-def test_dispatcher_step_limit_creates_no_step() -> None:
+def test_dispatcher_step_limit_records_rejected_step_and_event() -> None:
     async def run() -> None:
         engine = create_migration_engine(get_settings())
         host = new_host()
@@ -469,12 +474,32 @@ def test_dispatcher_step_limit_creates_no_step() -> None:
             assert adapter.calls == 0
 
             async with AsyncSession(engine) as session:
+                step_count = (
+                    await session.execute(
+                        select(ScanJob.step_count).where(ScanJob.id == job.id)
+                    )
+                ).scalar_one()
                 steps = (
                     await session.execute(
                         select(ExecutionStep).where(ExecutionStep.scan_job_id == job.id)
                     )
                 ).scalars().all()
-            assert len(steps) == 0
+                rejections = (
+                    await session.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "gate_rejected",
+                        )
+                    )
+                ).scalars().all()
+            assert step_count == MAX_STEPS
+            assert len(steps) == 1
+            assert steps[0].state == "rejected"
+            assert steps[0].gate_decision == "rejected"
+            assert steps[0].gate_reason == "step_limit"
+            assert steps[0].ticket_id is None
+            assert len(rejections) == 1
+            assert rejections[0].event_metadata["reason"] == "step_limit"
         finally:
             await _cleanup_linked(host, aid)
             await engine.dispose()
@@ -669,6 +694,374 @@ def test_dispatcher_skips_execution_step_when_assessment_id_is_null() -> None:
                 await _reset_control(session, stopped=False)
                 await session.commit()
                 await purge_host(session, host)
+            await engine.dispose()
+
+    run_pg(run)
+
+
+async def _set_running_lease(
+    session: AsyncSession, job: ScanJob, *, worker_id: str = "test-worker"
+) -> ScanJob:
+    await session.execute(
+        text(
+            "UPDATE scan_jobs "
+            "SET status = 'running', "
+            "    lease_owner = :w, "
+            "    lease_expires_at = now() + interval '120 seconds', "
+            "    fence = fence + 1, "
+            "    started_at = now() "
+            "WHERE id = :id"
+        ),
+        {"w": worker_id, "id": job.id},
+    )
+    await session.flush()
+    await session.refresh(job)
+    return job
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("case", ["cost_limit", "replay"])
+def test_dispatcher_late_rejection_records_step_and_event(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """D33: cost_limit / replay は前段 TX ロールバック後に独立 TX で拒否ステップとイベントを残す。"""
+
+    async def run() -> None:
+        engine = create_migration_engine(get_settings())
+        host = new_host()
+        aid: uuid.UUID | None = None
+        orig_bound: int | None = None
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
+                job, aid = await _create_linked_job(session, host=host)
+                if case == "cost_limit":
+                    orig_bound = (
+                        await session.execute(
+                            text(
+                                "SELECT cost_upper_bound FROM tool_registry "
+                                "WHERE tool_id = 'http_fetch'"
+                            )
+                        )
+                    ).scalar_one()
+                    await session.execute(
+                        text(
+                            "UPDATE tool_registry SET cost_upper_bound = 200 "
+                            "WHERE tool_id = 'http_fetch'"
+                        )
+                    )
+                await session.commit()
+
+            scope = _scope(host)
+            if case == "replay":
+                token, claims = ticket_mod.issue(
+                    job_id=job.id,
+                    fence=job.fence,
+                    tool_id="http_fetch",
+                    method="GET",
+                    host=host,
+                    port=443,
+                    path="/",
+                    scope=scope,
+                )
+                async with AsyncSession(engine) as session:
+                    session.add(
+                        TicketConsumption(ticket_id=claims.ticket_id, job_id=job.id)
+                    )
+                    await session.commit()
+                monkeypatch.setattr(
+                    dispatcher_mod, "issue", lambda **_: (token, claims)
+                )
+
+            adapter = CountingAdapter()
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
+            with pytest.raises(ScanFailure, match=f"gate:{case}"):
+                await d.run(job, scope, _noop_update, asyncio.Event())
+            assert adapter.calls == 0
+
+            async with AsyncSession(engine) as session:
+                job_row = await session.get(ScanJob, job.id)
+                assert job_row is not None
+                assert job_row.step_count == 0
+                assert job_row.cost_reserved == 0
+                steps = (
+                    await session.execute(
+                        select(ExecutionStep).where(ExecutionStep.scan_job_id == job.id)
+                    )
+                ).scalars().all()
+                rejections = (
+                    await session.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "gate_rejected",
+                        )
+                    )
+                ).scalars().all()
+            assert len(steps) == 1
+            assert steps[0].state == "rejected"
+            assert steps[0].gate_decision == "rejected"
+            assert steps[0].gate_reason == case
+            assert steps[0].ticket_id is None
+            assert len(rejections) == 1
+            assert rejections[0].event_metadata["reason"] == case
+        finally:
+            if orig_bound is not None:
+                async with pg_session() as owner:
+                    await owner.execute(
+                        text(
+                            "UPDATE tool_registry SET cost_upper_bound = :b "
+                            "WHERE tool_id = 'http_fetch'"
+                        ),
+                        {"b": orig_bound},
+                    )
+                    await owner.commit()
+            await _cleanup_linked(host, aid)
+            await engine.dispose()
+
+    run_pg(run)
+
+
+@pytest.mark.integration
+def test_dispatcher_requests_approval_and_resumes_after_approve() -> None:
+    """D25/D26/D29/D30/D31/D38/D39 改: 能力不足で承認要求し、承認後は合流して achieved=required。"""
+
+    async def run() -> None:
+        engine = create_migration_engine(get_settings())
+        host = new_host()
+        aid: uuid.UUID | None = None
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
+                job, aid = await _create_linked_job(
+                    session, host=host, mode="monitor", autonomy_level="Lv1"
+                )
+                job = await _set_running_lease(session, job)
+                await session.commit()
+
+            adapter = CountingAdapter()
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
+            with pytest.raises(ApprovalRequired) as exc_info:
+                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+            step_id = exc_info.value.step_id
+            assert adapter.calls == 0
+
+            async with AsyncSession(engine) as session:
+                job_row = await session.get(ScanJob, job.id)
+                step_row = await session.get(ExecutionStep, step_id)
+                req_events = (
+                    await session.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "approval_requested",
+                        )
+                    )
+                ).scalars().all()
+            assert job_row is not None
+            assert job_row.status == "awaiting_approval"
+            assert job_row.lease_owner is None
+            assert job_row.lease_expires_at is None
+            assert job_row.step_count == 0
+            assert step_row is not None
+            assert step_row.state == "awaiting_approval"
+            assert step_row.gate_decision == "approval_required"
+            assert step_row.achieved_capability == "none"
+            assert step_row.ticket_id is None
+            assert len(req_events) == 1
+            assert req_events[0].event_metadata["execution_step_id"] == str(step_id)
+
+            # 承認して再投入（queued -> running へ進めて Dispatcher を再実行）
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await approve_step(session, assessment_id=aid, step_id=step_id, commit=True)
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                resumed_job = await session.get(ScanJob, job.id)
+                assert resumed_job is not None
+                assert resumed_job.status == "queued"
+                assert resumed_job.requeued_at is not None
+                resumed_job = await _set_running_lease(session, resumed_job)
+                await session.commit()
+
+            outcome = await d.run(resumed_job, _scope(host), _noop_update, asyncio.Event())
+            assert adapter.calls == 1
+            assert outcome.execution_step_id == step_id
+
+            async with AsyncSession(engine) as session:
+                step_after = await session.get(ExecutionStep, step_id)
+                total_steps = (
+                    await session.execute(
+                        select(ExecutionStep).where(ExecutionStep.scan_job_id == job.id)
+                    )
+                ).scalars().all()
+            assert len(total_steps) == 1
+            assert step_after is not None
+            assert step_after.state == "running"
+            assert step_after.gate_decision == "allowed"
+            assert step_after.gate_reason == "approval_granted"
+            assert step_after.achieved_capability == "passive"
+            assert step_after.ticket_id is not None
+            assert step_after.started_at is not None
+        finally:
+            await _cleanup_linked(host, aid)
+            await engine.dispose()
+
+    run_pg(run)
+
+
+@pytest.mark.integration
+def test_dispatcher_rejects_approved_step_on_proposal_hash_mismatch() -> None:
+    """D38: proposal_hash が一致しない承認済みステップは無効とみなし通常ゲート評価へ落とす。"""
+
+    async def run() -> None:
+        engine = create_migration_engine(get_settings())
+        host = new_host()
+        aid: uuid.UUID | None = None
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
+                job, aid = await _create_linked_job(
+                    session, host=host, mode="monitor", autonomy_level="Lv1"
+                )
+                job = await _set_running_lease(session, job)
+                await session.commit()
+
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=CountingAdapter())
+            with pytest.raises(ApprovalRequired) as exc_info:
+                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+            old_step_id = exc_info.value.step_id
+
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await approve_step(session, assessment_id=aid, step_id=old_step_id, commit=False)
+                await session.execute(
+                    text("UPDATE execution_steps SET proposal_hash = :h WHERE id = :id"),
+                    {"h": "0" * 64, "id": old_step_id},
+                )
+                resumed_job = await session.get(ScanJob, job.id)
+                assert resumed_job is not None
+                resumed_job = await _set_running_lease(session, resumed_job)
+                await session.commit()
+
+            with pytest.raises(ApprovalRequired) as exc_info2:
+                await d.run(resumed_job, _scope(host), _noop_update, asyncio.Event())
+            assert exc_info2.value.step_id != old_step_id
+        finally:
+            await _cleanup_linked(host, aid)
+            await engine.dispose()
+
+    run_pg(run)
+
+
+@pytest.mark.integration
+def test_dispatcher_global_stop_skips_approved_step() -> None:
+    """D38: 承認済みステップがあっても全体停止スイッチが優先し、ステップを skipped/gate:stopped で閉じる。"""
+
+    async def run() -> None:
+        engine = create_migration_engine(get_settings())
+        host = new_host()
+        aid: uuid.UUID | None = None
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
+                job, aid = await _create_linked_job(
+                    session, host=host, mode="monitor", autonomy_level="Lv1"
+                )
+                job = await _set_running_lease(session, job)
+                await session.commit()
+
+            adapter = CountingAdapter()
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
+            with pytest.raises(ApprovalRequired) as exc_info:
+                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+            step_id = exc_info.value.step_id
+
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await approve_step(session, assessment_id=aid, step_id=step_id, commit=False)
+                await _reset_control(session, stopped=True)
+                resumed_job = await session.get(ScanJob, job.id)
+                assert resumed_job is not None
+                resumed_job = await _set_running_lease(session, resumed_job)
+                await session.commit()
+
+            with pytest.raises(ScanFailure, match="gate:stopped"):
+                await d.run(resumed_job, _scope(host), _noop_update, asyncio.Event())
+            assert adapter.calls == 0
+
+            async with AsyncSession(engine) as session:
+                step_after = await session.get(ExecutionStep, step_id)
+            assert step_after is not None
+            assert step_after.state == "skipped"
+            assert step_after.execution_status is None
+            assert step_after.error_code == "gate:stopped"
+            assert step_after.finished_at is not None
+        finally:
+            await _cleanup_linked(host, aid)
+            await engine.dispose()
+
+    run_pg(run)
+
+
+@pytest.mark.integration
+def test_dispatcher_resumed_step_late_rejection_closes_existing_step() -> None:
+    """合流後の遅延拒否（step_limit）は新規行を作らず既存承認済みステップを rejected で閉じる。"""
+
+    async def run() -> None:
+        engine = create_migration_engine(get_settings())
+        host = new_host()
+        aid: uuid.UUID | None = None
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await _reset_control(session, stopped=False)
+                job, aid = await _create_linked_job(
+                    session, host=host, mode="monitor", autonomy_level="Lv1"
+                )
+                job = await _set_running_lease(session, job)
+                await session.commit()
+
+            adapter = CountingAdapter()
+            d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
+            with pytest.raises(ApprovalRequired) as exc_info:
+                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+            step_id = exc_info.value.step_id
+
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await approve_step(session, assessment_id=aid, step_id=step_id, commit=False)
+                await session.execute(
+                    text("UPDATE scan_jobs SET step_count = :m WHERE id = :id"),
+                    {"m": MAX_STEPS, "id": job.id},
+                )
+                resumed_job = await session.get(ScanJob, job.id)
+                assert resumed_job is not None
+                resumed_job = await _set_running_lease(session, resumed_job)
+                await session.commit()
+
+            with pytest.raises(ScanFailure, match="gate:step_limit"):
+                await d.run(resumed_job, _scope(host), _noop_update, asyncio.Event())
+            assert adapter.calls == 0
+
+            async with AsyncSession(engine) as session:
+                steps = (
+                    await session.execute(
+                        select(ExecutionStep).where(ExecutionStep.scan_job_id == job.id)
+                    )
+                ).scalars().all()
+                rejections = (
+                    await session.execute(
+                        select(ScanJobEvent).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "gate_rejected",
+                        )
+                    )
+                ).scalars().all()
+            assert len(steps) == 1
+            assert steps[0].id == step_id
+            assert steps[0].state == "rejected"
+            assert steps[0].gate_decision == "rejected"
+            assert steps[0].gate_reason == "step_limit"
+            assert steps[0].execution_status is None
+            assert steps[0].error_code == "gate:step_limit"
+            assert steps[0].finished_at is not None
+            assert len(rejections) == 1
+            assert rejections[0].event_metadata["reason"] == "step_limit"
+        finally:
+            await _cleanup_linked(host, aid)
             await engine.dispose()
 
     run_pg(run)

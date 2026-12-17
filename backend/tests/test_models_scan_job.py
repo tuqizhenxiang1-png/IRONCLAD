@@ -63,7 +63,7 @@ def test_scan_jobs_columns() -> None:
         "planned_url_count", "processed_url_count", "unreached_url_count",
         "current_stage", "request_id", "error_code", "error_message", "scope",
         "scope_version", "fence", "lease_owner", "lease_expires_at", "row_version",
-        "created_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",
+        "created_at", "requeued_at", "started_at", "finished_at", "cancel_requested_at", "duration_ms",
         "assessment_id", "step_count", "chain_head_hash", "chain_length",
         "cost_budget", "cost_used", "cost_used_estimated", "cost_reserved",
         "cost_reserved_fence", "cost_reservation_id", "cost_reservation_state",
@@ -160,7 +160,7 @@ def test_scan_jobs_status_values() -> None:
     sql = _normalize(_checks(_table(ScanJob))["ck_scan_jobs_scan_job_status"])
 
     for value in (
-        "queued", "validating", "running", "cancelling",
+        "queued", "validating", "running", "awaiting_approval", "cancelling",
         "cancelled", "completed", "failed",
     ):
         assert f"'{value}'" in sql
@@ -172,7 +172,7 @@ def test_scan_jobs_error_code_values() -> None:
     for value in (
         "VALIDATION_FAILED", "TARGET_UNREACHABLE", "TIMEOUT", "SCANNER_ERROR",
         "LEASE_EXPIRED", "CANCEL_UNCONFIRMED", "INTERNAL", "STALE_QUEUED",
-        "COST_OVERAGE", "SCOPE_VIOLATION", "SCHEME_DOWNGRADE",
+        "COST_OVERAGE", "SCOPE_VIOLATION", "SCHEME_DOWNGRADE", "APPROVAL_DENIED",
     ):
         assert f"'{value}'" in sql
 

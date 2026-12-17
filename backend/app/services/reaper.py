@@ -202,7 +202,7 @@ async def fail_stale_queued(
             conditions = [
                 ScanJob.status == "queued",
                 ScanJob.lease_owner.is_(None),
-                ScanJob.created_at
+                func.coalesce(ScanJob.requeued_at, ScanJob.created_at)
                 < func.now() - text("make_interval(secs => :s)"),
                 ~exists().where(
                     ScanHostQuarantine.target_host == ScanJob.target_host

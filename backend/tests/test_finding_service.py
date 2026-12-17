@@ -1085,3 +1085,58 @@ def test_both_step_and_candidate_capability_null_is_unknown() -> None:
             await _cleanup_env(env)
 
     run_pg(scenario)
+
+
+# --- 10d-1: D32 判定順（gate -> status -> achieved NULL） ---
+
+
+@pytest.mark.integration
+def test_gate_pending_precedes_capability_unknown() -> None:
+    """D32: gate_decision='approval_required' は achieved=None より先に GATE_PENDING を返す。"""
+
+    async def scenario() -> None:
+        env = await _setup_env(
+            gate_decision="approval_required",
+            execution_status=None,
+            achieved_capability=None,
+        )
+        try:
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env, achieved_capability=None),
+                    actor="worker",
+                    commit=True,
+                )
+            assert result.verdict == FindingVerdict.INCONCLUSIVE
+            assert result.reason_code == ReasonCode.GATE_PENDING
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_status_incomplete_precedes_capability_unknown() -> None:
+    """D32: execution_status != 'success' は achieved=None より先に STATUS_INCOMPLETE を返す。"""
+
+    async def scenario() -> None:
+        env = await _setup_env(
+            gate_decision="allowed",
+            execution_status="partial",
+            achieved_capability=None,
+        )
+        try:
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(env, achieved_capability=None),
+                    actor="worker",
+                    commit=True,
+                )
+            assert result.verdict == FindingVerdict.INCONCLUSIVE
+            assert result.reason_code == ReasonCode.STATUS_INCOMPLETE
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)

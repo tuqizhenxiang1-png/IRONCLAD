@@ -46,9 +46,15 @@ ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 ERROR_CODES: Final[frozenset[str]] = frozenset(m.value for m in ScanErrorCode)
 QUARANTINE_REASONS: Final[frozenset[str]] = frozenset(m.value for m in QuarantineReason)
 ACTORS: Final[frozenset[str]] = frozenset(m.value for m in ScanJobActor)
-GATE_REJECTION_REASONS: Final[frozenset[str]] = frozenset(
-    m.value for m in Reason if m is not Reason.OK
+GATE_REJECTION_REASONS: Final[frozenset[str]] = (
+    frozenset(
+        m.value
+        for m in Reason
+        if m not in (Reason.OK, Reason.APPROVAL_REQUIRED)
+    )
+    | {"cost_limit", "step_limit", "replay"}
 )
+APPROVAL_DECISIONS: Final[frozenset[str]] = frozenset({"approved", "denied"})
 FINDING_VERDICTS: Final[frozenset[str]] = frozenset(
     {"confirmed", "potential", "inconclusive"}
 )
@@ -184,6 +190,16 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "gate_rejected": {
         "tool_id": _short_string,
         "reason": _enum(GATE_REJECTION_REASONS),
+    },
+    "approval_requested": {
+        "execution_step_id": _short_string,
+        "tool_id": _short_string,
+        "reason": _short_string,
+    },
+    "approval_decided": {
+        "execution_step_id": _short_string,
+        "decision": _enum(APPROVAL_DECISIONS),
+        "error_code": _enum(ERROR_CODES),
     },
     "evidence_recorded": {
         "evidence_id": _short_string,

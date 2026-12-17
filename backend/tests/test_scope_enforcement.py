@@ -78,3 +78,42 @@ def test_decision_is_frozen():
     d = call()
     with pytest.raises(Exception):
         d.verdict = Verdict.REJECTED
+
+
+@pytest.mark.parametrize(
+    ("required", "granted", "expected_verdict", "expected_reason"),
+    [
+        ("none", "none", Verdict.ALLOWED, Reason.OK),
+        ("passive", "none", Verdict.APPROVAL_REQUIRED, Reason.APPROVAL_REQUIRED),
+        ("passive", "passive", Verdict.ALLOWED, Reason.OK),
+        ("active", "passive", Verdict.APPROVAL_REQUIRED, Reason.APPROVAL_REQUIRED),
+        ("active", "active", Verdict.ALLOWED, Reason.OK),
+    ],
+)
+def test_capability_approval_matrix(
+    required: str,
+    granted: str,
+    expected_verdict: Verdict,
+    expected_reason: Reason,
+):
+    tool = ToolSpec(
+        tool_id="http_fetch",
+        operation_tier=1,
+        timeout_ms=5000,
+        enabled=True,
+        required_validation_capability=required,
+    )
+    d = call(tool=tool, granted_capability=granted)
+    assert (d.verdict, d.reason) == (expected_verdict, expected_reason)
+
+
+def test_rejection_precedes_approval_required():
+    tool = ToolSpec(
+        tool_id="http_fetch",
+        operation_tier=1,
+        timeout_ms=5000,
+        enabled=True,
+        required_validation_capability="active",
+    )
+    d = call(tool=tool, host="evil.test", granted_capability="none")
+    assert (d.verdict, d.reason) == (Verdict.REJECTED, Reason.SCOPE_VIOLATION)

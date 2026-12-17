@@ -1527,3 +1527,227 @@ def test_worker_completion_keeps_success_when_cancel_event_arrives_late() -> Non
             await _cleanup_with_assessment(host, aid)
 
     run_pg(scenario)
+
+
+# --- 10d-1: 承認待ち駐機と承認後再開（Worker + Dispatcher 一貫） ---
+
+
+@pytest.mark.integration
+def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
+    """D25〜D31 / D38 / D39 改: monitor で駐機 → approve_step → 再開完了 → Finding CONFIRMED。"""
+    from app.execution.dispatcher import Dispatcher
+    from app.models.finding import FindingVerdict
+    from app.services import stop_gate
+    from app.services.approval_service import approve_step
+    from app.services.assessment_service import create_assessment
+    from app.services.finding_service import (
+        FindingCandidate,
+        ReasonCode,
+        evaluate_finding,
+    )
+    from app.services.scan_job_service import create_job
+    from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
+    from tests.conftest import role_session
+
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        try:
+            org_id = get_settings().organization_id
+            assert org_id is not None
+            scope = ScopeSnapshot(
+                allowed_hosts=(host,),
+                allowed_cidrs=("0.0.0.0/0", "::/0"),
+                allowed_ports=(80, 443),
+                allowed_paths=("/",),
+                excluded_hosts=(),
+                excluded_cidrs=(),
+                excluded_paths=(),
+                allow_redirects=True,
+                max_redirects=3,
+                allowed_methods=("GET", "HEAD"),
+                allowed_operations=("http_fetch",),
+                limits=ScopeLimits(
+                    max_requests=100,
+                    max_depth=3,
+                    request_timeout_ms=10_000,
+                    total_timeout_ms=600_000,
+                    max_response_bytes=1_000_000,
+                ),
+            )
+            async with pg_session() as owner:
+                await owner.execute(
+                    text(
+                        "UPDATE global_control "
+                        "SET stopped = false, stopped_at = NULL, stopped_by = NULL, "
+                        "    heartbeat_at = now() WHERE id = 1"
+                    )
+                )
+                assessment = await create_assessment(
+                    owner,
+                    organization_id=org_id,
+                    owner_id=uuid.uuid4(),
+                    target_url=f"https://{host}/",
+                    mode="monitor",
+                    autonomy_level="Lv1",
+                    scope=scope.to_json_dict(),
+                    budget={"cost": 100},
+                    commit=False,
+                )
+                aid = assessment.id
+                job = await create_job(
+                    owner,
+                    target_url=f"https://{host}/",
+                    scope=scope,
+                    profile="light",
+                    organization_id=org_id,
+                    assessment_id=aid,
+                    commit=False,
+                )
+                await owner.execute(
+                    text(
+                        "UPDATE scan_jobs "
+                        "SET created_at = TIMESTAMPTZ '1970-01-01 00:00:00+00' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+                await owner.commit()
+
+            calls = 0
+
+            async def fake_adapter(j, s, update, cancel) -> ScanOutcome:
+                nonlocal calls
+                calls += 1
+                await update(50, "fetch")
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=12,
+                    elapsed_ms=5,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"content-type": ["text/plain"]},
+                    response_body="approved-ok",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                )
+
+            gate = stop_gate.StopGate()
+            gate.start()
+            gate.set_blocked(False)
+
+            engine = _engine()
+            try:
+                disp = Dispatcher(engine, gate=gate, adapter=fake_adapter)
+                worker = Worker(
+                    engine,
+                    worker_id=WORKER,
+                    scanner=disp.run,
+                    resolver=_public,
+                    heartbeat_seconds=60.0,
+                )
+                # 1 回目: 承認待ちで駐機（adapter は呼ばれない）
+                assert await worker.run_once() is True
+                assert calls == 0
+
+                async with pg_session() as owner:
+                    parked = await owner.get(ScanJob, job.id)
+                    assert parked is not None
+                    assert parked.status == "awaiting_approval"
+                    assert parked.lease_owner is None
+                    assert parked.lease_expires_at is None
+                    step_id = (
+                        await owner.execute(
+                            text(
+                                "SELECT id FROM execution_steps "
+                                "WHERE scan_job_id = :jid"
+                            ),
+                            {"jid": job.id},
+                        )
+                    ).scalar_one()
+
+                # 承認 → queued へ再投入
+                async with pg_session() as owner:
+                    await approve_step(
+                        owner,
+                        assessment_id=aid,
+                        step_id=step_id,
+                        actor="user",
+                        commit=True,
+                    )
+
+                # 2 回目: 再 claim して承認済みステップを合流実行 → completed
+                assert await worker.run_once() is True
+                assert calls == 1
+            finally:
+                await engine.dispose()
+
+            async with pg_session() as owner:
+                done_job = await owner.get(ScanJob, job.id)
+                assert done_job is not None
+                assert done_job.status == "completed"
+                step_row = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, gate_decision, gate_reason, "
+                            "       execution_status, achieved_capability "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+                assert step_row == (
+                    "succeeded",
+                    "allowed",
+                    "approval_granted",
+                    "success",
+                    "passive",
+                )
+                ev_id = (
+                    await owner.execute(
+                        text(
+                            "SELECT id FROM evidences "
+                            "WHERE assessment_id = :aid AND execution_step_id = :sid"
+                        ),
+                        {"aid": aid, "sid": step_id},
+                    )
+                ).scalar_one()
+
+            # 承認後実行のステップで Finding が CONFIRMED に到達できること（D39 改）
+            async with role_session("app_worker") as worker_sess:
+                eval_res = await evaluate_finding(
+                    worker_sess,
+                    candidate=FindingCandidate(
+                        assessment_id=aid,
+                        title="Approved finding",
+                        description="Verified after approval.",
+                        evidence_ids=[ev_id],
+                        execution_step_id=step_id,
+                        achieved_capability=None,
+                        reference_ids=["CWE-693"],
+                    ),
+                    actor="worker",
+                    commit=True,
+                )
+            assert eval_res.verdict == FindingVerdict.CONFIRMED
+            assert eval_res.reason_code == ReasonCode.OK
+        finally:
+            if aid is not None:
+                async with pg_session() as owner:
+                    await owner.execute(
+                        text(
+                            "DELETE FROM finding_evidences WHERE finding_id IN "
+                            "(SELECT id FROM findings WHERE assessment_id = :aid)"
+                        ),
+                        {"aid": aid},
+                    )
+                    await owner.execute(
+                        text("DELETE FROM findings WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                    await owner.commit()
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)

@@ -328,7 +328,7 @@ def test_app_worker_updates_only_state() -> None:
 
 @pytest.mark.integration
 def test_app_worker_has_no_table_level_update() -> None:
-    """E-6: テーブル単位 UPDATE 無し、許可 11 列以外に UPDATE 権限が残っていないこと。"""
+    """E-6: テーブル単位 UPDATE 無し、app_worker 11 列・app_web 5 列以外に UPDATE 権限が無いこと。"""
     allowed_cols = (
         "state",
         "updated_at",
@@ -341,6 +341,13 @@ def test_app_worker_has_no_table_level_update() -> None:
         "execution_status",
         "gate_reason",
         "achieved_capability",
+    )
+    web_allowed_cols = (
+        "state",
+        "gate_decision",
+        "gate_reason",
+        "finished_at",
+        "updated_at",
     )
     denied_cols = (
         "id",
@@ -361,6 +368,11 @@ def test_app_worker_has_no_table_level_update() -> None:
             assert (
                 await owner.execute(
                     text("select has_table_privilege('app_worker','execution_steps','UPDATE')")
+                )
+            ).scalar_one() is False
+            assert (
+                await owner.execute(
+                    text("select has_table_privilege('app_web','execution_steps','UPDATE')")
                 )
             ).scalar_one() is False
             granted_actual = (
@@ -402,9 +414,10 @@ def test_app_worker_has_no_table_level_update() -> None:
                     )
                 )
             ).all()
-            assert {tuple(row) for row in column_grants} == {
-                ("app_worker", col) for col in allowed_cols
+            expected_grants = {("app_worker", col) for col in allowed_cols} | {
+                ("app_web", col) for col in web_allowed_cols
             }
+            assert {tuple(row) for row in column_grants} == expected_grants
             await owner.rollback()
 
     run_pg(scenario)

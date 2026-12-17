@@ -1,10 +1,11 @@
 """Validation capability の決定論的導出。
 
-[意味] achieved_capability は「実行時に到達しうる検証水準」であり、脆弱性の
-検証成功を意味しない。Finding の confirmed 判定とは独立に扱う。
+[意味] achieved_capability は「そのステップに認可された水準と tool 要求の積」であり、
+脆弱性の検証成功を意味しない。Finding の confirmed 判定とは独立に扱う。
 
-granted は assessment の mode と autonomy_level の積で決まり、achieved は
-granted と tool の required_validation_capability の積で決まる。
+- 通常経路: granted（assessment の mode × autonomy_level）と tool 要求の積
+- 明示承認後の合流経路（D39 改）: 人間の承認により当該ステップに限って認可が
+  tool の required_validation_capability まで引き上げられる
 """
 
 from __future__ import annotations

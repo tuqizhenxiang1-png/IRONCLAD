@@ -45,6 +45,7 @@ class ScanJobStatus(StrEnum):
     QUEUED = "queued"
     VALIDATING = "validating"
     RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
     CANCELLING = "cancelling"
     CANCELLED = "cancelled"
     COMPLETED = "completed"
@@ -75,6 +76,7 @@ class ScanErrorCode(StrEnum):
     COST_OVERAGE = "COST_OVERAGE"
     SCOPE_VIOLATION = "SCOPE_VIOLATION"
     SCHEME_DOWNGRADE = "SCHEME_DOWNGRADE"
+    APPROVAL_DENIED = "APPROVAL_DENIED"
 
 
 class ScanEventType(StrEnum):
@@ -256,6 +258,7 @@ class ScanJob(Base):
     created_at: Mapped[Any] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    requeued_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     started_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Any | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_requested_at: Mapped[Any | None] = mapped_column(
@@ -266,7 +269,7 @@ class ScanJob(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_scan_jobs"),
         CheckConstraint(
-            "status IN ('queued','validating','running','cancelling',"
+            "status IN ('queued','validating','running','awaiting_approval','cancelling',"
             "'cancelled','completed','partial','failed')",
             name="scan_job_status",
         ),
@@ -308,7 +311,8 @@ class ScanJob(Base):
         CheckConstraint(
             "error_code IN ('VALIDATION_FAILED','TARGET_UNREACHABLE','TIMEOUT',"
             "'SCANNER_ERROR','LEASE_EXPIRED','CANCEL_UNCONFIRMED','USER_CANCELLED',"
-            "'INTERNAL','STALE_QUEUED','COST_OVERAGE','SCOPE_VIOLATION','SCHEME_DOWNGRADE')",
+            "'INTERNAL','STALE_QUEUED','COST_OVERAGE','SCOPE_VIOLATION','SCHEME_DOWNGRADE',"
+            "'APPROVAL_DENIED')",
             name="scan_error_code",
         ),
         CheckConstraint("target_port BETWEEN 1 AND 65535", name="target_port_range"),

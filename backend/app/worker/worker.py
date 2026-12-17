@@ -383,6 +383,9 @@ class Worker:
             outcome = await self._scanner(
                 job, scope, self._updater(job_id, fence, cancel), cancel
             )
+        except dispatcher.ApprovalRequired:
+            logger.info("job_awaiting_approval job=%s", job_id)
+            return
         finally:
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError):

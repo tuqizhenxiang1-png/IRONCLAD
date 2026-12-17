@@ -105,13 +105,25 @@ TRANSITIONS: Final[dict[tuple[str, str], tuple[str, frozenset[str]]]] = {
     ("running", "completed"): ("scan_completed", frozenset({"scan_completed"})),
     ("running", "partial"): ("scan_partial", frozenset({"scan_partial"})),
     ("running", "failed"): ("scan_failed", frozenset({"scan_failed"})),
+    ("running", "awaiting_approval"): (
+        "approval_requested",
+        frozenset({"approval_requested"}),
+    ),
+    ("awaiting_approval", "queued"): (
+        "approval_decided",
+        frozenset({"approval_decided"}),
+    ),
+    ("awaiting_approval", "failed"): (
+        "approval_decided",
+        frozenset({"approval_decided", "scan_failed"}),
+    ),
     ("cancelling", "cancelled"): ("scan_cancelled", frozenset({"scan_cancelled"})),
     ("cancelling", "completed"): ("scan_completed", frozenset({"scan_completed"})),
     ("cancelling", "failed"): ("scan_failed", frozenset({"scan_failed"})),
 }
 
 LEASE_REQUIRED: Final[frozenset[tuple[str, str]]] = frozenset(
-    key for key in TRANSITIONS if key[0] != "queued"
+    key for key in TRANSITIONS if key[0] not in ("queued", "awaiting_approval")
 )
 
 _DURATION_MS = func.greatest(
@@ -492,6 +504,13 @@ async def transition_job(
                 )
             else:
                 values["progress"] = _PROGRESS_FROM_COUNTS
+    elif new_status == "awaiting_approval":
+        values["fence"] = ScanJob.fence + 1
+        values["lease_owner"] = None
+        values["lease_expires_at"] = None
+    elif expected_status == "awaiting_approval" and new_status == "queued":
+        values["fence"] = ScanJob.fence + 1
+        values["requeued_at"] = func.now()
 
     conditions = [
         ScanJob.id == job_id,
