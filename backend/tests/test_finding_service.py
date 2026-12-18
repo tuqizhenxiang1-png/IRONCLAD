@@ -1140,3 +1140,112 @@ def test_status_incomplete_precedes_capability_unknown() -> None:
             await _cleanup_env(env)
 
     run_pg(scenario)
+
+
+# --- risk_service 統合（D55 / D56） ---
+
+
+@pytest.mark.integration
+def test_finding_persists_risk_models_as_jsonb_dicts() -> None:
+    """D55/D56: assess_risk の各モデルを FindingCandidate で受け JSONB へ dict 保存する。"""
+    from app.services.risk_service import assess_risk
+
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            risk = assess_risk(
+                vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                allow_localhost=True,
+                allow_private=False,
+                allowed_port_count=2,
+                evidence_count=1,
+                execution_status="success",
+                achieved_capability="passive",
+            )
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(
+                        env,
+                        cvss=risk.cvss,
+                        environmental_risk=risk.environmental_risk,
+                        confidence=risk.confidence,
+                    ),
+                    actor="worker",
+                    commit=True,
+                )
+
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT cvss, environmental_risk, confidence "
+                            "FROM findings WHERE id = :fid"
+                        ),
+                        {"fid": result.finding_id},
+                    )
+                ).one()
+            assert row[0] == risk.cvss.model_dump()
+            assert row[1] == risk.environmental_risk.model_dump()
+            assert row[2] == risk.confidence.model_dump()
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_finding_accepts_empty_dict_and_defaults_for_risk_fields() -> None:
+    """D55: {} や省略でも既定値モデルとして受理・保存される。"""
+    from app.services.risk_service import Confidence, CvssScore, EnvironmentalRisk
+
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as worker:
+                result = await evaluate_finding(
+                    worker,
+                    candidate=_candidate(
+                        env,
+                        cvss={},
+                        environmental_risk={},
+                        confidence={},
+                    ),
+                    actor="worker",
+                    commit=True,
+                )
+
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT cvss, environmental_risk, confidence "
+                            "FROM findings WHERE id = :fid"
+                        ),
+                        {"fid": result.finding_id},
+                    )
+                ).one()
+            assert row[0] == CvssScore().model_dump()
+            assert row[1] == EnvironmentalRisk().model_dump()
+            assert row[2] == Confidence().model_dump()
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_finding_candidate_rejects_extra_keys_in_risk_fields() -> None:
+    """D55/D56: extra='forbid' により risk 各モデルの余剰キーは ValidationError。"""
+    from pydantic import ValidationError
+
+    base = {
+        "assessment_id": uuid.uuid4(),
+        "title": "Extra key test",
+        "description": "desc",
+        "evidence_ids": [uuid.uuid4()],
+        "execution_step_id": uuid.uuid4(),
+        "achieved_capability": "passive",
+    }
+    for field in ("cvss", "environmental_risk", "confidence"):
+        with pytest.raises(ValidationError):
+            FindingCandidate(**{**base, field: {"unexpected": 1}})

@@ -30,6 +30,7 @@ from app.models.tool_registry import ToolRegistry
 from app.services.event_metadata import ALLOWED_METADATA
 from app.services.event_service import append_event
 from app.services.evidence_service import _canonical_bytes
+from app.services.risk_service import Confidence, CvssScore, EnvironmentalRisk
 
 # 条件 3 の比較専用マップ。他の箇所から参照しない。
 CAPABILITY_LEVEL: dict[str, int] = {"none": 0, "passive": 1, "active": 2}
@@ -64,9 +65,9 @@ class FindingCandidate(BaseModel):
     execution_step_id: uuid.UUID
     achieved_capability: Literal["none", "passive", "active"] | None
     reference_ids: list[str] = Field(default_factory=list)
-    cvss: dict[str, Any] = Field(default_factory=dict)
-    environmental_risk: dict[str, Any] = Field(default_factory=dict)
-    confidence: dict[str, Any] = Field(default_factory=dict)
+    cvss: CvssScore = Field(default_factory=CvssScore)
+    environmental_risk: EnvironmentalRisk = Field(default_factory=EnvironmentalRisk)
+    confidence: Confidence = Field(default_factory=Confidence)
 
     @field_validator("title")
     @classmethod
@@ -179,9 +180,9 @@ async def _persist(
                 description=candidate.description,
                 verdict=verdict,
                 reference_ids=reference_ids,
-                confidence=candidate.confidence,
-                cvss=candidate.cvss,
-                environmental_risk=candidate.environmental_risk,
+                confidence=candidate.confidence.model_dump(),
+                cvss=candidate.cvss.model_dump(),
+                environmental_risk=candidate.environmental_risk.model_dump(),
                 state="open",
                 updated_at=_now(),
             )
