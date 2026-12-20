@@ -110,6 +110,19 @@ class ExecutionStep(Base):
     gate_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     tool_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     achieved_capability: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_state: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_attempts: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("0")
+    )
+    analysis_attempt_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    analysis_started_at: Mapped[Any | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    analysis_finished_at: Mapped[Any | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_execution_steps"),
@@ -133,6 +146,20 @@ class ExecutionStep(Base):
             "achieved_capability IN ('none','passive','active')",
             name="achieved_capability",
         ),
+        CheckConstraint(
+            "analysis_state IN ('pending','running','done','failed')",
+            name="analysis_state",
+        ),
+        CheckConstraint(
+            "analysis_attempts >= 0 AND analysis_attempts <= 3",
+            name="analysis_attempts",
+        ),
         Index("ix_execution_steps_assessment_state", "assessment_id", "state"),
         Index("ix_execution_steps_scan_job", "scan_job_id"),
+        Index(
+            "ix_execution_steps_analysis_pending",
+            "analysis_state",
+            "analysis_started_at",
+            postgresql_where=text("analysis_state IN ('pending','running')"),
+        ),
     )

@@ -122,7 +122,10 @@ async def _job_with_graph(session, host: str):
 
 
 async def _drop_graph(session, assessment_id, tool_id) -> None:
-    """purge_host の対象外（assessments / findings / tool_registry）を片付ける。"""
+    """purge_host の対象外（assessments / findings / tool_registry）を片付ける。
+
+    assessment 配下の findings は step 紐づき可否を問わず全削除する（グラフ後片付けのため）。
+    """
     await session.execute(
         text(
             "delete from finding_evidences where finding_id in"
@@ -131,14 +134,14 @@ async def _drop_graph(session, assessment_id, tool_id) -> None:
         {"a": assessment_id},
     )
     await session.execute(
+        text("delete from findings where assessment_id = :a"), {"a": assessment_id}
+    )
+    await session.execute(
         text("delete from evidences where assessment_id = :a"), {"a": assessment_id}
     )
     await session.execute(
         text("delete from execution_steps where assessment_id = :a"),
         {"a": assessment_id},
-    )
-    await session.execute(
-        text("delete from findings where assessment_id = :a"), {"a": assessment_id}
     )
     await session.execute(
         text("delete from assessments where id = :a"), {"a": assessment_id}

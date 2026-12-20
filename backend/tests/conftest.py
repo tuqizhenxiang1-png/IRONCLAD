@@ -65,6 +65,7 @@ from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.models.evidence import Evidence
 from app.models.execution_step import ExecutionStep
+from app.models.finding import Finding
 from app.models.finding_evidence import FindingEvidence
 from app.models.scan_host_quarantine import ScanHostQuarantine
 from app.models.scan_job import ScanJob, ScanJobEvent
@@ -100,14 +101,17 @@ async def pg_session() -> AsyncIterator[AsyncSession]:
 async def purge_host(session: AsyncSession, host: str) -> None:
     """対象ホストの Job と、それを参照する行を削除する。
 
-    参照元はすべて ON DELETE RESTRICT のため、依存の深い側から消す。順序:
+    参照元は ON DELETE RESTRICT（ただし finding_evidences.finding_id のみ CASCADE）のため、
+    依存の深い側から消す。順序:
     scan_job_events -> ticket_consumptions -> scan_host_quarantines
-    -> finding_evidences -> evidences -> execution_steps -> scan_jobs。
+    -> finding_evidences -> findings(step 紐づき) -> evidences -> execution_steps -> scan_jobs。
 
-    findings は purge 対象外。対象外の finding が対象 evidence を参照していても
-    finding_evidences の行だけを消し、finding 本体と reference_ids は残す
-    （evidence 行自体が消えるため紐付けは保持できない）。reference_ids に
-    残る ID は参照切れになる。Confirmed の再評価と本番 purge での扱いは
+    execution_step_id を持つ findings は削除し、NULL のものは残す。
+    CASCADE は Finding 削除時のみ発火する。NULL-step の Finding が evidence を
+    参照している場合に備え、finding_evidences の明示削除が必要。
+    対象外の finding が対象 evidence を参照していても finding_evidences の行だけを消し、
+    finding 本体と reference_ids は残す（evidence 行自体が消えるため紐付けは保持できない）。
+    reference_ids に残る ID は参照切れになる。Confirmed の再評価と本番 purge での扱いは
     後続フェーズの課題とする。
 
     削除対象は先に確定させ、再評価しない。
@@ -163,6 +167,11 @@ async def purge_host(session: AsyncSession, host: str) -> None:
                 FindingEvidence.evidence_id.in_(evidence_ids)
             )
         )
+    if step_ids:
+        await session.execute(
+            delete(Finding).where(Finding.execution_step_id.in_(step_ids))
+        )
+    if evidence_ids:
         await session.execute(delete(Evidence).where(Evidence.id.in_(evidence_ids)))
     if step_ids:
         await session.execute(

@@ -328,7 +328,7 @@ def test_app_worker_updates_only_state() -> None:
 
 @pytest.mark.integration
 def test_app_worker_has_no_table_level_update() -> None:
-    """E-6: テーブル単位 UPDATE 無し、app_worker 11 列・app_web 5 列以外に UPDATE 権限が無いこと。"""
+    """E-6: テーブル単位 UPDATE 無し、app_worker 16 列・app_web 5 列以外に UPDATE 権限が無いこと。"""
     allowed_cols = (
         "state",
         "updated_at",
@@ -341,6 +341,11 @@ def test_app_worker_has_no_table_level_update() -> None:
         "execution_status",
         "gate_reason",
         "achieved_capability",
+        "analysis_state",
+        "analysis_attempts",
+        "analysis_attempt_id",
+        "analysis_started_at",
+        "analysis_finished_at",
     )
     web_allowed_cols = (
         "state",

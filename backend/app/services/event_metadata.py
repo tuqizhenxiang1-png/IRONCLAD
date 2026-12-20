@@ -73,6 +73,10 @@ FINDING_REASON_CODES: Final[frozenset[str]] = frozenset(
         "REFERENCE_MISSING",
     }
 )
+ANALYSIS_STAGES: Final[frozenset[str]] = frozenset({"analysis"})
+ANALYSIS_REASONS: Final[frozenset[str]] = frozenset(
+    {"ANALYSIS_ERROR", "INVALID_OUTPUT", "TIMEOUT"}
+)
 
 _WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
@@ -217,6 +221,11 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
         "evidence_count": _int_range(1, 10_000),
         "linked_evidence_count": _int_range(0, 10_000),
         "reference_count": _int_range(0, 10_000),
+    },
+    "analysis_failed": {
+        "stage": _enum(ANALYSIS_STAGES),
+        "reason": _enum(ANALYSIS_REASONS),
+        "attempts": _int_range(1, 3),
     },
 }
 

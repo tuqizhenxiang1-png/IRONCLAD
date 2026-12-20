@@ -207,3 +207,44 @@ def test_approval_events_metadata() -> None:
                 "decision": "maybe",
             },
         )
+
+
+def test_analysis_failed_metadata_valid() -> None:
+    out = validate_metadata(
+        "analysis_failed",
+        {"stage": "analysis", "reason": "TIMEOUT", "attempts": 2},
+    )
+    assert out == {"stage": "analysis", "reason": "TIMEOUT", "attempts": 2}
+
+
+def test_analysis_failed_rejects_invalid_stage() -> None:
+    with pytest.raises(InvalidEventMetadataError, match="not in allowed"):
+        validate_metadata(
+            "analysis_failed",
+            {"stage": "other", "reason": "TIMEOUT", "attempts": 1},
+        )
+
+
+def test_analysis_failed_rejects_attempts_out_of_range() -> None:
+    with pytest.raises(InvalidEventMetadataError, match="out of range"):
+        validate_metadata(
+            "analysis_failed",
+            {"stage": "analysis", "reason": "TIMEOUT", "attempts": 4},
+        )
+
+
+def test_analysis_failed_rejects_attempts_zero() -> None:
+    with pytest.raises(InvalidEventMetadataError, match="out of range"):
+        validate_metadata(
+            "analysis_failed",
+            {"stage": "analysis", "reason": "TIMEOUT", "attempts": 0},
+        )
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_analysis_failed_accepts_attempt_bounds(attempts: int) -> None:
+    out = validate_metadata(
+        "analysis_failed",
+        {"stage": "analysis", "reason": "TIMEOUT", "attempts": attempts},
+    )
+    assert out["attempts"] == attempts
