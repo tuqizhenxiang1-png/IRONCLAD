@@ -1249,3 +1249,180 @@ def test_finding_candidate_rejects_extra_keys_in_risk_fields() -> None:
     for field in ("cvss", "environmental_risk", "confidence"):
         with pytest.raises(ValidationError):
             FindingCandidate(**{**base, field: {"unexpected": 1}})
+
+
+# --- 36..41: 重複防止（ON CONFLICT）と NULL 経路 ---
+
+
+def test_created_defaults_to_true() -> None:
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                res = await evaluate_finding(
+                    session, candidate=_candidate(env), actor="worker", commit=True
+                )
+            assert res.created is True
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_duplicate_step_and_cwe_returns_existing_without_event() -> None:
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                first = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-693"),
+                    actor="worker",
+                    commit=True,
+                )
+                second = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-693"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert first.created is True
+            assert second.created is False
+            assert second.finding_id == first.finding_id
+            assert second.verdict == first.verdict
+            assert second.reference_ids == first.reference_ids
+            assert second.reason_code == ReasonCode.OK
+            async with pg_session() as owner:
+                findings = await owner.scalar(
+                    text("SELECT count(*) FROM findings WHERE assessment_id = :aid"),
+                    {"aid": env["assessment_id"]},
+                )
+                events = await owner.scalar(
+                    text(
+                        "SELECT count(*) FROM scan_job_events "
+                        "WHERE job_id = :jid AND event_type = 'finding_evaluated'"
+                    ),
+                    {"jid": env["job_id"]},
+                )
+            assert findings == 1
+            assert events == 1
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_duplicate_preserves_existing_verdict_and_references() -> None:
+    """既存 Finding の verdict / reference_ids が変更済みでも今回算出値で上書きせず既存値を返す。"""
+
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                first = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-693"),
+                    actor="worker",
+                    commit=True,
+                )
+            async with pg_session() as owner:
+                await owner.execute(
+                    text(
+                        "UPDATE findings SET verdict = 'potential', "
+                        "reference_ids = ARRAY['CWE-200']::text[] WHERE id = :fid"
+                    ),
+                    {"fid": first.finding_id},
+                )
+                await owner.commit()
+            async with role_session("app_worker") as session:
+                second = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-693"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert second.created is False
+            assert second.finding_id == first.finding_id
+            assert second.verdict == FindingVerdict.POTENTIAL
+            assert second.reference_ids == ["CWE-200"]
+            assert second.reason_code == ReasonCode.OK
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_duplicate_step_different_cwe_creates_second() -> None:
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                first = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-693"),
+                    actor="worker",
+                    commit=True,
+                )
+                second = await evaluate_finding(
+                    session,
+                    candidate=_candidate(env, cwe_id="CWE-200"),
+                    actor="worker",
+                    commit=True,
+                )
+            assert second.created is True
+            assert second.finding_id != first.finding_id
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_null_cwe_never_conflicts() -> None:
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                first = await evaluate_finding(
+                    session, candidate=_candidate(env), actor="worker", commit=True
+                )
+                second = await evaluate_finding(
+                    session, candidate=_candidate(env), actor="worker", commit=True
+                )
+            assert first.created is True
+            assert second.created is True
+            assert second.finding_id != first.finding_id
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)
+
+
+def test_unresolved_step_writes_null_execution_step_id() -> None:
+    async def scenario() -> None:
+        env = await _setup_env()
+        try:
+            async with role_session("app_worker") as session:
+                res = await evaluate_finding(
+                    session,
+                    candidate=_candidate(
+                        env, execution_step_id=uuid.uuid4(), cwe_id="CWE-693"
+                    ),
+                    actor="worker",
+                    commit=True,
+                )
+            assert res.reason_code == ReasonCode.STEP_UNRESOLVED
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT execution_step_id, cwe_id FROM findings "
+                            "WHERE id = :fid"
+                        ),
+                        {"fid": res.finding_id},
+                    )
+                ).one()
+            assert row == (None, "CWE-693")
+        finally:
+            await _cleanup_env(env)
+
+    run_pg(scenario)

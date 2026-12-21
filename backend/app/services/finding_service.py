@@ -16,7 +16,8 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +36,8 @@ from app.services.risk_service import Confidence, CvssScore, EnvironmentalRisk
 # 条件 3 の比較専用マップ。他の箇所から参照しない。
 CAPABILITY_LEVEL: dict[str, int] = {"none": 0, "passive": 1, "active": 2}
 _ASSESSMENT_FK = "fk_findings_assessment_id_assessments"
+# uq_findings_step_cwe の部分 UNIQUE 述語。Migration と同一文字列を保つ。
+_DEDUP_PREDICATE = "execution_step_id IS NOT NULL AND cwe_id IS NOT NULL"
 
 
 class ReasonCode(StrEnum):
@@ -63,6 +66,7 @@ class FindingCandidate(BaseModel):
     description: str
     evidence_ids: list[uuid.UUID] = Field(min_length=1)
     execution_step_id: uuid.UUID
+    cwe_id: str | None = None
     achieved_capability: Literal["none", "passive", "active"] | None
     reference_ids: list[str] = Field(default_factory=list)
     cvss: CvssScore = Field(default_factory=CvssScore)
@@ -89,6 +93,7 @@ class FindingEvaluation(BaseModel):
     verdict: FindingVerdict
     reason_code: ReasonCode
     reference_ids: list[str]
+    created: bool = True
 
 
 def _now() -> datetime:
@@ -164,50 +169,91 @@ async def _persist(
     job_id: uuid.UUID | None,
     fence: int,
     tool_id: str | None,
+    resolved_step_id: uuid.UUID | None,
     commit: bool,
 ) -> FindingEvaluation:
     """判定結果を永続化する。
+
+    重複判定キーは (execution_step_id, cwe_id)。部分 UNIQUE 述語と一致する
+    `index_elements` / `index_where` を明示し、競合しても例外でトランザクションを
+    壊さず、同一トランザクション内で既存行を返す。
 
     契約: append_event は SAVEPOINT 解放後に実行するため、イベント記録が失敗しても
     Finding は SAVEPOINT 外で残る。呼び出し側は commit=False で例外を受けた場合、
     必ず session.rollback() すること。
     """
+    inserted_id: uuid.UUID | None = None
+    existing: tuple[uuid.UUID, str, list[str]] | None = None
     try:
         async with session.begin_nested():
-            finding = Finding(
-                assessment_id=candidate.assessment_id,
-                title=candidate.title,
-                description=candidate.description,
-                verdict=verdict,
-                reference_ids=reference_ids,
-                confidence=candidate.confidence.model_dump(),
-                cvss=candidate.cvss.model_dump(),
-                environmental_risk=candidate.environmental_risk.model_dump(),
-                state="open",
-                updated_at=_now(),
-            )
-            session.add(finding)
-            await session.flush()
-            # commit 前に PK を確定させる（expire_on_commit=True や SET LOCAL 解除後の再 SELECT を防ぐ）
-            finding_id = finding.id
-
-            for index, evidence_id in enumerate(linkable_evidence_ids):
-                session.add(
-                    FindingEvidence(
-                        finding_id=finding_id,
-                        evidence_id=evidence_id,
-                        role="primary" if index == 0 else "supporting",
-                    )
+            inserted_id = await session.scalar(
+                pg_insert(Finding)
+                .values(
+                    assessment_id=candidate.assessment_id,
+                    execution_step_id=resolved_step_id,
+                    cwe_id=candidate.cwe_id,
+                    title=candidate.title,
+                    description=candidate.description,
+                    verdict=verdict,
+                    reference_ids=reference_ids,
+                    confidence=candidate.confidence.model_dump(),
+                    cvss=candidate.cvss.model_dump(),
+                    environmental_risk=candidate.environmental_risk.model_dump(),
+                    state="open",
+                    updated_at=_now(),
                 )
-            await session.flush()
+                .on_conflict_do_nothing(
+                    index_elements=[Finding.execution_step_id, Finding.cwe_id],
+                    index_where=text(_DEDUP_PREDICATE),
+                )
+                .returning(Finding.id)
+            )
+            if inserted_id is None:
+                row = (
+                    await session.execute(
+                        select(
+                            Finding.id, Finding.verdict, Finding.reference_ids
+                        ).where(
+                            Finding.execution_step_id == resolved_step_id,
+                            Finding.cwe_id == candidate.cwe_id,
+                        )
+                    )
+                ).first()
+                if row is None:
+                    raise RuntimeError(
+                        "ON CONFLICT DO NOTHING returned no row and no duplicate"
+                    )
+                existing = (row[0], row[1], list(row[2]))
+            else:
+                for index, evidence_id in enumerate(linkable_evidence_ids):
+                    session.add(
+                        FindingEvidence(
+                            finding_id=inserted_id,
+                            evidence_id=evidence_id,
+                            role="primary" if index == 0 else "supporting",
+                        )
+                    )
+                await session.flush()
     except IntegrityError as exc:
         if _is_assessment_fk(exc):
             raise AssessmentNotFound(str(candidate.assessment_id)) from exc
         raise
 
+    if existing is not None:
+        if commit:
+            await session.commit()
+        return FindingEvaluation(
+            finding_id=existing[0],
+            verdict=FindingVerdict(existing[1]),
+            reason_code=reason,
+            reference_ids=existing[2],
+            created=False,
+        )
+
+    assert inserted_id is not None
     if job_id is not None:
         raw: dict[str, Any] = {
-            "finding_id": str(finding_id),
+            "finding_id": str(inserted_id),
             "assessment_id": str(candidate.assessment_id),
             "execution_step_id": str(candidate.execution_step_id),
             "tool_id": tool_id,
@@ -237,7 +283,7 @@ async def _persist(
         await session.commit()
 
     return FindingEvaluation(
-        finding_id=finding_id,
+        finding_id=inserted_id,
         verdict=verdict,
         reason_code=reason,
         reference_ids=reference_ids,
@@ -336,6 +382,12 @@ async def evaluate_finding(
             else:
                 verdict, reason = FindingVerdict("confirmed"), ReasonCode.OK
 
+    resolved_step_id = (
+        step.id
+        if step is not None and step.assessment_id == candidate.assessment_id
+        else None
+    )
+
     return await _persist(
         session,
         candidate,
@@ -348,5 +400,6 @@ async def evaluate_finding(
         job_id=job_id,
         fence=fence,
         tool_id=tool_id,
+        resolved_step_id=resolved_step_id,
         commit=commit,
     )

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.mock_ai import DeterministicMockAI
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.models.scan_job import ScanJob, ScanJobEvent
@@ -698,13 +699,28 @@ async def _create_assessment_for_host(owner: AsyncSession, host: str) -> uuid.UU
 
 async def _cleanup_with_assessment(host: str, assessment_id: uuid.UUID | None) -> None:
     async with pg_session() as owner:
+        # purge_host が step 紐づき Finding / Evidence を先に落とす（evidences の FK は RESTRICT）。
+        await purge_host(owner, host)
         if assessment_id is not None:
+            await owner.execute(
+                text(
+                    "DELETE FROM finding_evidences WHERE finding_id IN "
+                    "(SELECT id FROM findings WHERE assessment_id = :aid)"
+                ),
+                {"aid": assessment_id},
+            )
+            await owner.execute(
+                text("DELETE FROM findings WHERE assessment_id = :aid"),
+                {"aid": assessment_id},
+            )
             await owner.execute(
                 text("DELETE FROM evidences WHERE assessment_id = :aid"),
                 {"aid": assessment_id},
             )
-        await purge_host(owner, host)
-        if assessment_id is not None:
+            await owner.execute(
+                text("DELETE FROM execution_steps WHERE assessment_id = :aid"),
+                {"aid": assessment_id},
+            )
             await owner.execute(
                 text("DELETE FROM assessments WHERE id = :aid"),
                 {"aid": assessment_id},
@@ -1536,18 +1552,11 @@ def test_worker_completion_keeps_success_when_cancel_event_arrives_late() -> Non
 def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
     """D25〜D31 / D38 / D39 改: monitor で駐機 → approve_step → 再開完了 → Finding CONFIRMED。"""
     from app.execution.dispatcher import Dispatcher
-    from app.models.finding import FindingVerdict
     from app.services import stop_gate
     from app.services.approval_service import approve_step
     from app.services.assessment_service import create_assessment
-    from app.services.finding_service import (
-        FindingCandidate,
-        ReasonCode,
-        evaluate_finding,
-    )
     from app.services.scan_job_service import create_job
     from app.services.scope_snapshot import ScopeLimits, ScopeSnapshot
-    from tests.conftest import role_session
 
     host = _host()
 
@@ -1628,7 +1637,10 @@ def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
                     elapsed_ms=5,
                     final_url=j.target_url,
                     progress=99,
-                    response_headers={"content-type": ["text/plain"]},
+                    response_headers={
+                        "content-type": ["text/plain"],
+                        "server": ["nginx/1.25"],
+                    },
                     response_body="approved-ok",
                     response_body_encoding="utf-8",
                     response_truncated=False,
@@ -1647,6 +1659,7 @@ def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
                     scanner=disp.run,
                     resolver=_public,
                     heartbeat_seconds=60.0,
+                    analysis_client=DeterministicMockAI(),
                 )
                 # 1 回目: 承認待ちで駐機（adapter は呼ばれない）
                 assert await worker.run_once() is True
@@ -1692,7 +1705,9 @@ def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
                     await owner.execute(
                         text(
                             "SELECT state, gate_decision, gate_reason, "
-                            "       execution_status, achieved_capability "
+                            "       execution_status, achieved_capability, "
+                            "       analysis_state, analysis_attempts, "
+                            "       analysis_finished_at IS NOT NULL "
                             "FROM execution_steps WHERE id = :sid"
                         ),
                         {"sid": step_id},
@@ -1704,50 +1719,602 @@ def test_worker_parks_on_approval_required_and_resumes_to_confirmed() -> None:
                     "approval_granted",
                     "success",
                     "passive",
+                    "done",
+                    1,
+                    True,
                 )
-                ev_id = (
+                findings = (
                     await owner.execute(
                         text(
-                            "SELECT id FROM evidences "
-                            "WHERE assessment_id = :aid AND execution_step_id = :sid"
+                            "SELECT id, verdict, cwe_id FROM findings "
+                            "WHERE execution_step_id = :sid"
                         ),
-                        {"aid": aid, "sid": step_id},
+                        {"sid": step_id},
+                    )
+                ).all()
+                assert len(findings) == 1
+                assert findings[0][1] == "confirmed"
+                assert findings[0][2] == "CWE-200"
+                linked = (
+                    await owner.execute(
+                        text(
+                            "SELECT count(*) FROM finding_evidences "
+                            "WHERE finding_id = :fid"
+                        ),
+                        {"fid": findings[0][0]},
                     )
                 ).scalar_one()
-
-            # 承認後実行のステップで Finding が CONFIRMED に到達できること（D39 改）
-            async with role_session("app_worker") as worker_sess:
-                eval_res = await evaluate_finding(
-                    worker_sess,
-                    candidate=FindingCandidate(
-                        assessment_id=aid,
-                        title="Approved finding",
-                        description="Verified after approval.",
-                        evidence_ids=[ev_id],
-                        execution_step_id=step_id,
-                        achieved_capability=None,
-                        reference_ids=["CWE-693"],
-                    ),
-                    actor="worker",
-                    commit=True,
+                assert linked >= 1
+                order = (
+                    (
+                        await owner.execute(
+                            text(
+                                "SELECT event_type FROM scan_job_events "
+                                "WHERE job_id = :jid AND event_type IN "
+                                "('scan_completed','finding_evaluated') "
+                                "ORDER BY event_seq"
+                            ),
+                            {"jid": job.id},
+                        )
+                    )
+                    .scalars()
+                    .all()
                 )
-            assert eval_res.verdict == FindingVerdict.CONFIRMED
-            assert eval_res.reason_code == ReasonCode.OK
+                assert order == ["scan_completed", "finding_evaluated"]
         finally:
-            if aid is not None:
-                async with pg_session() as owner:
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+# --- 10e-2b: 解析連携・Recovery・CAS 競合 ---
+
+
+def _open_gate():
+    from app.services import stop_gate
+
+    gate = stop_gate.StopGate()
+    gate.start()
+    gate.set_blocked(False)
+    return gate
+
+
+def _http_fetch_scope(host: str):
+    from tests.conftest import build_scope
+
+    return build_scope(host).model_copy(update={"allowed_operations": ("http_fetch",)})
+
+
+async def _reset_global_control(owner: AsyncSession) -> None:
+    await owner.execute(
+        text(
+            "UPDATE global_control "
+            "SET stopped = false, stopped_at = NULL, stopped_by = NULL, "
+            "    heartbeat_at = now() WHERE id = 1"
+        )
+    )
+
+
+async def _seed_analysis_step(
+    owner: AsyncSession,
+    *,
+    host: str,
+    analysis_state: str = "pending",
+    analysis_attempts: int = 0,
+    started_ago: int | None = None,
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    from app.services.evidence_service import record_evidence
+    from app.services.scan_job_service import create_job
+
+    org_id = get_settings().organization_id
+    assert org_id is not None
+    aid = await _create_assessment_for_host(owner, host)
+    scope = _http_fetch_scope(host)
+    job = await create_job(
+        owner,
+        target_url=f"https://{host}/",
+        scope=scope,
+        profile="light",
+        organization_id=org_id,
+        assessment_id=aid,
+        commit=False,
+    )
+    await owner.execute(
+        text("UPDATE scan_jobs SET status = 'completed' WHERE id = :jid"),
+        {"jid": job.id},
+    )
+    started_expr = (
+        "NULL"
+        if started_ago is None
+        else (
+            "now()"
+            if started_ago == 0
+            else f"now() - interval '{started_ago} seconds'"
+        )
+    )
+    step_id = (
+        await owner.execute(
+            text(
+                "INSERT INTO execution_steps ("
+                "assessment_id, scan_job_id, step_index, tool_id, proposal_hash, "
+                "tool_input, tier, scope_version, state, updated_at, "
+                "gate_decision, execution_status, achieved_capability, "
+                "analysis_state, analysis_attempts, analysis_started_at"
+                ") VALUES ("
+                ":aid, :jid, 1, 'http_fetch', :ph, :ti, 1, 1, 'succeeded', now(), "
+                "'allowed', 'success', 'passive', :st, :att, "
+                f"{started_expr}) RETURNING id"
+            ),
+            {
+                "aid": aid,
+                "jid": job.id,
+                "ph": uuid.uuid4().hex,
+                "ti": f'{{"method": "GET", "target_url": "https://{host}/"}}',
+                "st": analysis_state,
+                "att": analysis_attempts,
+            },
+        )
+    ).scalar_one()
+    await record_evidence(
+        owner,
+        assessment_id=aid,
+        execution_step_id=step_id,
+        scan_job_id=job.id,
+        fence=job.fence,
+        kind="http_response",
+        source="http_adapter",
+        payload={
+            "status_code": 200,
+            "final_url": f"https://{host}/",
+            "response_headers": {"server": ["nginx/1.25"]},
+            "response_body": "ok",
+        },
+    )
+    return aid, job.id, step_id
+
+
+@pytest.mark.integration
+def test_worker_completion_leaves_pending_without_client() -> None:
+    from app.execution.dispatcher import Dispatcher
+    from app.services.scan_job_service import create_job
+
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                await _reset_global_control(owner)
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_job(
+                    owner,
+                    target_url=f"https://{host}/",
+                    scope=_http_fetch_scope(host),
+                    profile="light",
+                    organization_id=get_settings().organization_id,
+                    assessment_id=aid,
+                    commit=False,
+                )
+                await owner.execute(
+                    text(
+                        "UPDATE scan_jobs "
+                        "SET created_at = TIMESTAMPTZ '1970-01-01 00:00:00+00' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+                await owner.commit()
+
+            async def fake_adapter(j, s, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=2,
+                    elapsed_ms=1,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"server": ["nginx"]},
+                    response_body="ok",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                )
+
+            worker = Worker(
+                engine,
+                worker_id=WORKER,
+                scanner=Dispatcher(engine, gate=_open_gate(), adapter=fake_adapter).run,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+            )
+            assert await worker.run_once() is True
+
+            async with pg_session() as owner:
+                state = (
                     await owner.execute(
                         text(
-                            "DELETE FROM finding_evidences WHERE finding_id IN "
-                            "(SELECT id FROM findings WHERE assessment_id = :aid)"
+                            "SELECT analysis_state, analysis_attempts "
+                            "FROM execution_steps WHERE scan_job_id = :jid"
                         ),
-                        {"aid": aid},
+                        {"jid": job.id},
                     )
+                ).one()
+                findings = await owner.scalar(
+                    text("SELECT count(*) FROM findings WHERE assessment_id = :aid"),
+                    {"aid": aid},
+                )
+            assert state == ("pending", 0)
+            assert findings == 0
+        finally:
+            await engine.dispose()
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_analysis_runs_on_completion() -> None:
+    from app.execution.dispatcher import Dispatcher
+    from app.services.scan_job_service import create_job
+
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                await _reset_global_control(owner)
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_job(
+                    owner,
+                    target_url=f"https://{host}/",
+                    scope=_http_fetch_scope(host),
+                    profile="light",
+                    organization_id=get_settings().organization_id,
+                    assessment_id=aid,
+                    commit=False,
+                )
+                await owner.execute(
+                    text(
+                        "UPDATE scan_jobs "
+                        "SET created_at = TIMESTAMPTZ '1970-01-01 00:00:00+00' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+                await owner.commit()
+
+            async def fake_adapter(j, s, update, cancel) -> ScanOutcome:
+                await update(50, "fetch")
+                return ScanOutcome(
+                    status_code=200,
+                    hops=1,
+                    bytes_read=2,
+                    elapsed_ms=1,
+                    final_url=j.target_url,
+                    progress=99,
+                    response_headers={"server": ["nginx"]},
+                    response_body="ok",
+                    response_body_encoding="utf-8",
+                    response_truncated=False,
+                )
+
+            worker = Worker(
+                engine,
+                worker_id=WORKER,
+                scanner=Dispatcher(engine, gate=_open_gate(), adapter=fake_adapter).run,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=DeterministicMockAI(),
+            )
+            assert await worker.run_once() is True
+
+            async with pg_session() as owner:
+                state = (
                     await owner.execute(
-                        text("DELETE FROM findings WHERE assessment_id = :aid"),
-                        {"aid": aid},
+                        text(
+                            "SELECT analysis_state, analysis_attempts "
+                            "FROM execution_steps WHERE scan_job_id = :jid"
+                        ),
+                        {"jid": job.id},
                     )
-                    await owner.commit()
+                ).one()
+                verdicts = (
+                    (
+                        await owner.execute(
+                            text(
+                                "SELECT verdict FROM findings WHERE assessment_id = :aid"
+                            ),
+                            {"aid": aid},
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert state == ("done", 1)
+            assert verdicts == ["confirmed"]
+        finally:
+            await engine.dispose()
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_recovery_is_throttled_by_clock() -> None:
+    from app.ai.contract import AnalysisResult
+
+    host1, host2 = _host(), _host()
+
+    async def scenario() -> None:
+        aid1: uuid.UUID | None = None
+        aid2: uuid.UUID | None = None
+        now = [1000.0]
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                aid1, _, _ = await _seed_analysis_step(owner, host=host1)
+                await owner.commit()
+
+            calls = 0
+
+            class _Counting:
+                async def analyze(self, request):
+                    nonlocal calls
+                    calls += 1
+                    return AnalysisResult()
+
+            worker = Worker(
+                engine,
+                worker_id=WORKER,
+                scanner=_fast_scan,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=_Counting(),
+                clock=lambda: now[0],
+            )
+            await worker.run_once()
+            assert calls == 1
+
+            async with pg_session() as owner:
+                aid2, _, _ = await _seed_analysis_step(owner, host=host2)
+                await owner.commit()
+
+            now[0] += 10.0
+            await worker.run_once()
+            assert calls == 1
+
+            now[0] += 60.0
+            await worker.run_once()
+            assert calls == 2
+        finally:
+            await engine.dispose()
+            await _cleanup_with_assessment(host1, aid1)
+            await _cleanup_with_assessment(host2, aid2)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_recovery_handles_states_limits_and_exhaustion() -> None:
+    """pending / stale running / cooldown 後 failed を回収し、上限 5 件と attempts>=3 除外を守る。"""
+    hosts = [_host() for _ in range(7)]
+
+    async def scenario() -> None:
+        aids: list[tuple[str, uuid.UUID | None]] = []
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                # 0: pending, 1: stale running (>120s), 2: failed cooldown (>600s)
+                # 3..5: pending x3 (計 6 件回収可能 → 1 回の上限は 5 件)
+                # 6: failed attempts=3 (除外対象)
+                specs = [
+                    (hosts[0], "pending", 0, None),
+                    (hosts[1], "running", 1, 130),
+                    (hosts[2], "failed", 1, 610),
+                    (hosts[3], "pending", 0, None),
+                    (hosts[4], "pending", 0, None),
+                    (hosts[5], "pending", 0, None),
+                    (hosts[6], "failed", 3, 9999),
+                ]
+                step_ids: list[uuid.UUID] = []
+                for h, st, att, ago in specs:
+                    aid, _, sid = await _seed_analysis_step(
+                        owner,
+                        host=h,
+                        analysis_state=st,
+                        analysis_attempts=att,
+                        started_ago=ago,
+                    )
+                    aids.append((h, aid))
+                    step_ids.append(sid)
+                await owner.commit()
+
+            now = [1000.0]
+            worker = Worker(
+                engine,
+                worker_id=WORKER,
+                scanner=_fast_scan,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=DeterministicMockAI(),
+                clock=lambda: now[0],
+            )
+            # 1 回目: 最大 5 件のみ回収
+            await worker.run_once()
+            async with pg_session() as owner:
+                done_count_1 = await owner.scalar(
+                    text(
+                        "SELECT count(*) FROM execution_steps "
+                        "WHERE id = ANY(:ids) AND analysis_state = 'done'"
+                    ),
+                    {"ids": step_ids[:6]},
+                )
+                exhausted_state = await owner.scalar(
+                    text("SELECT analysis_state FROM execution_steps WHERE id = :sid"),
+                    {"sid": step_ids[6]},
+                )
+            assert done_count_1 == 5
+            assert exhausted_state == "failed"
+
+            # 60 秒後にもう 1 回: 残り 1 件を回収（attempts=3 は引き続き除外）
+            now[0] += 60.0
+            await worker.run_once()
+            async with pg_session() as owner:
+                done_count_2 = await owner.scalar(
+                    text(
+                        "SELECT count(*) FROM execution_steps "
+                        "WHERE id = ANY(:ids) AND analysis_state = 'done'"
+                    ),
+                    {"ids": step_ids[:6]},
+                )
+                exhausted_state_2 = (
+                    await owner.execute(
+                        text(
+                            "SELECT analysis_state, analysis_attempts "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_ids[6]},
+                    )
+                ).one()
+            assert done_count_2 == 6
+            assert exhausted_state_2 == ("failed", 3)
+        finally:
+            await engine.dispose()
+            for h, aid in aids:
+                await _cleanup_with_assessment(h, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_recovery_cas_contention_between_two_workers() -> None:
+    """2 つの Worker が同時 Recovery しても CAS で 1 回のみ解析される。"""
+    from app.ai.contract import AnalysisResult, ProposedFinding
+
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                aid, _, step_id = await _seed_analysis_step(owner, host=host)
+                await owner.commit()
+
+            calls = 0
+
+            class _SlowClient:
+                async def analyze(self, request):
+                    nonlocal calls
+                    calls += 1
+                    await asyncio.sleep(0.05)
+                    return AnalysisResult(
+                        findings=[
+                            ProposedFinding(
+                                title="Server banner",
+                                description="desc",
+                                cwe_id="CWE-200",
+                            )
+                        ]
+                    )
+
+            client = _SlowClient()
+            w1 = Worker(
+                engine,
+                worker_id="worker-a",
+                scanner=_fast_scan,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=client,
+            )
+            w2 = Worker(
+                engine,
+                worker_id="worker-b",
+                scanner=_fast_scan,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=client,
+            )
+            await asyncio.gather(w1.run_once(), w2.run_once())
+            assert calls == 1
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT analysis_state, analysis_attempts "
+                            "FROM execution_steps WHERE id = :sid"
+                        ),
+                        {"sid": step_id},
+                    )
+                ).one()
+                cnt = await owner.scalar(
+                    text("SELECT count(*) FROM findings WHERE execution_step_id = :sid"),
+                    {"sid": step_id},
+                )
+            assert row == ("done", 1)
+            assert cnt == 1
+        finally:
+            await engine.dispose()
+            await _cleanup_with_assessment(host, aid)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_worker_recovery_failure_does_not_block_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.scan_job_service import create_job
+
+    host = _host()
+
+    async def scenario() -> None:
+        aid: uuid.UUID | None = None
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                aid = await _create_assessment_for_host(owner, host)
+                job = await create_job(
+                    owner,
+                    target_url=f"https://{host}/",
+                    scope=_http_fetch_scope(host),
+                    profile="light",
+                    organization_id=get_settings().organization_id,
+                    assessment_id=aid,
+                    commit=False,
+                )
+                await owner.execute(
+                    text(
+                        "UPDATE scan_jobs "
+                        "SET created_at = TIMESTAMPTZ '1970-01-01 00:00:00+00' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+                await owner.commit()
+
+            async def boom(*args, **kwargs):
+                raise RuntimeError("recovery down")
+
+            monkeypatch.setattr("app.orchestrator.analyze_pending_steps", boom)
+            worker = Worker(
+                engine,
+                worker_id=WORKER,
+                scanner=_fast_scan,
+                resolver=_public,
+                heartbeat_seconds=60.0,
+                analysis_client=DeterministicMockAI(),
+            )
+            assert await worker.run_once() is True
+            async with pg_session() as owner:
+                row = await owner.get(ScanJob, job.id)
+                assert row is not None
+                assert row.status == "completed"
+        finally:
+            await engine.dispose()
             await _cleanup_with_assessment(host, aid)
 
     run_pg(scenario)

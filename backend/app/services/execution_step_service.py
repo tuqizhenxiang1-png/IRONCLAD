@@ -191,8 +191,12 @@ async def close_step_in_session(
     error_code: str | None = None,
     gate_decision: str | None = None,
     gate_reason: str | None = None,
+    analysis_state: str | None = None,
 ) -> None:
-    """呼び出し側のトランザクション内でステップを閉塞する。"""
+    """呼び出し側のトランザクション内でステップを閉塞する。
+
+    `analysis_state` は解析対象にする場合のみ渡す（NULL のままなら対象外）。
+    """
     values: dict[str, Any] = {
         "state": state,
         "execution_status": execution_status,
@@ -204,6 +208,8 @@ async def close_step_in_session(
         values["gate_decision"] = gate_decision
     if gate_reason is not None:
         values["gate_reason"] = gate_reason
+    if analysis_state is not None:
+        values["analysis_state"] = analysis_state
     await session.execute(
         update(ExecutionStep).where(ExecutionStep.id == step_id).values(**values)
     )

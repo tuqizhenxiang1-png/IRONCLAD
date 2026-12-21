@@ -25,6 +25,8 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app import orchestrator
+from app.ai.contract import AnalysisClient
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
 from app.execution import dispatcher
@@ -62,6 +64,7 @@ HEARTBEAT_SECONDS: Final[float] = 40.0
 IDLE_SLEEP_SECONDS: Final[float] = 1.0
 IDLE_SLEEP_MAX_SECONDS: Final[float] = 10.0
 REAP_INTERVAL_SECONDS: Final[float] = 15.0
+RECOVERY_INTERVAL_SECONDS: Final[float] = 60.0
 
 Updater = Callable[[int, str], Awaitable[None]]
 Scanner = Callable[
@@ -122,6 +125,8 @@ class Worker:
         scanner: Scanner | None = None,
         resolver: Resolver = resolve_addresses,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
+        analysis_client: AnalysisClient | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._engine = engine
         self._worker_id = worker_id
@@ -132,6 +137,9 @@ class Worker:
         ).run
         self._resolver = resolver
         self._heartbeat_seconds = heartbeat_seconds
+        self._analysis_client = analysis_client
+        self._clock = clock
+        self._last_recovery_at: float | None = None
 
     def start_heartbeat(self) -> None:
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
@@ -430,6 +438,13 @@ class Worker:
         assessment_id = job.assessment_id
         step_id = outcome.execution_step_id
         record_ev = assessment_id is not None and outcome.status_code is not None
+        exec_status = execution_status_for(outcome, cancelled=False)
+        # 解析対象は success かつ assessment 紐づきのステップのみ（Evidence が必ず 1 件以上ある）。
+        analysis_pending = (
+            step_id is not None
+            and assessment_id is not None
+            and exec_status == "success"
+        )
         hook: Callable[[AsyncSession], Awaitable[None]] | None = None
         if record_ev or step_id is not None:
 
@@ -451,7 +466,8 @@ class Worker:
                         session,
                         step_id,
                         state="succeeded",
-                        execution_status=execution_status_for(outcome, cancelled=False),
+                        execution_status=exec_status,
+                        analysis_state="pending" if analysis_pending else None,
                     )
 
             hook = _record
@@ -488,6 +504,17 @@ class Worker:
                 evidence=hook,
                 commit=False,
             )
+
+        if analysis_pending and step_id is not None and self._analysis_client is not None:
+            try:
+                await orchestrator.analyze_step(
+                    self._engine,
+                    step_id,
+                    scope=scope,
+                    client=self._analysis_client,
+                )
+            except Exception:
+                logger.exception("analysis_step_failed step=%s", step_id)
 
     async def _fail_safely(
         self,
@@ -527,8 +554,25 @@ class Worker:
             except ScanJobServiceError:
                 await session.rollback()
 
+    async def _recover_analysis(self) -> None:
+        """未完了解析を拾う。失敗しても通常処理を止めない。"""
+        if self._analysis_client is None:
+            return
+        now = self._clock()
+        last = self._last_recovery_at
+        if last is not None and now - last < RECOVERY_INTERVAL_SECONDS:
+            return
+        self._last_recovery_at = now
+        try:
+            await orchestrator.analyze_pending_steps(
+                self._engine, client=self._analysis_client
+            )
+        except Exception:
+            logger.exception("analysis_recovery_failed")
+
     async def run_once(self) -> bool:
         """1 件処理する。対象が無ければ False。"""
+        await self._recover_analysis()
         async with AsyncSession(self._engine, expire_on_commit=False) as session:
             job = await claim_next_job(session, worker_id=self._worker_id)
         if job is None:
