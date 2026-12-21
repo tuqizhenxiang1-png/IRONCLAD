@@ -154,7 +154,7 @@ def test_execution_steps_analysis_state_valid_values() -> None:
         try:
             _org, aid, _jid, sid = await _seed_step(host)
             async with pg_session() as owner:
-                for state in ("pending", "running", "done", "failed"):
+                for state in ("pending", "running", "done", "failed", "skipped"):
                     await owner.execute(
                         text(
                             "UPDATE execution_steps SET analysis_state = :st "
@@ -169,7 +169,7 @@ def test_execution_steps_analysis_state_valid_values() -> None:
                         {"sid": sid},
                     )
                 ).scalar_one()
-            assert final == "failed"
+            assert final == "skipped"
         finally:
             await _cleanup(host, aid)
 

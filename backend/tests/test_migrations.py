@@ -27,7 +27,7 @@ from app.models.base import Base
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 INITIAL_REVISION = "4f3c1a9b7d2e"
-HEAD_REVISION = "a2c3d4e5f6b7"
+HEAD_REVISION = "b3d4e5f6a7b8"
 
 _RAW_URL = (
     "postgresql://postgres.ref:s3cretpw@db.example.supabase.co:5432/postgres?sslmode=require"
@@ -166,7 +166,7 @@ def test_revision_chain_reaches_initial() -> None:
 
     revision = script.get_revision(HEAD_REVISION)
     assert revision is not None
-    assert revision.down_revision == "f1a2b3c4d5e6"
+    assert revision.down_revision == "a2c3d4e5f6b7"
 
     seen: list[str] = []
     current = revision

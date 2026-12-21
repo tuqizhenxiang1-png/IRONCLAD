@@ -152,7 +152,7 @@ class ExecutionStep(Base):
             name="achieved_capability",
         ),
         CheckConstraint(
-            "analysis_state IN ('pending','running','done','failed')",
+            "analysis_state IN ('pending','running','done','failed','skipped')",
             name="analysis_state",
         ),
         CheckConstraint(
