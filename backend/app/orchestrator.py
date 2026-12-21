@@ -46,6 +46,14 @@ BODY_EXCERPT_CHARS = 2_000
 INVALID_OUTPUT = "INVALID_OUTPUT"
 TIMEOUT = "TIMEOUT"
 ANALYSIS_ERROR = "ANALYSIS_ERROR"
+SCOPE_VERSION_MISMATCH = "SCOPE_VERSION_MISMATCH"
+
+
+class ScopeVersionMismatchError(RuntimeError):
+    """scan_jobs と execution_steps の scope_version が一致しない。
+
+    決定論的な不整合。同一入力で再試行しても解消しない。
+    """
 
 # 定数のみを埋め込むため f-string でよい。CAS は 1 文で原子化する。
 _CLAIM_SQL = text(
@@ -171,7 +179,10 @@ async def _load_context(
             if job is None:
                 raise RuntimeError(f"scan_job missing for step {step_id}")
             if job.scope_version != step.scope_version:
-                raise RuntimeError("scope_version mismatch on recovery")
+                raise ScopeVersionMismatchError(
+                    f"scope_version mismatch step={step.scope_version} "
+                    f"job={job.scope_version}"
+                )
             resolved = ScopeSnapshot.model_validate(job.scope)
     return step, evidences, resolved
 
@@ -344,9 +355,31 @@ async def analyze_step(
 
     try:
         context = await _load_context(engine, step_id, scope)
+    except ScopeVersionMismatchError:
+        logger.warning(
+            "analysis_scope_version_mismatch step=%s request_id=%s",
+            step_id,
+            request_id,
+        )
+        await _record_failure(
+            engine,
+            step_id,
+            attempt_id,
+            attempts,
+            SCOPE_VERSION_MISMATCH,
+            request_id=request_id,
+        )
+        return True
     except Exception:
         logger.exception("analysis_context_failed step=%s", step_id)
-        await _record_failure(engine, step_id, attempt_id, attempts, ANALYSIS_ERROR)
+        await _record_failure(
+            engine,
+            step_id,
+            attempt_id,
+            attempts,
+            ANALYSIS_ERROR,
+            request_id=request_id,
+        )
         return True
     if context is None:
         return True
@@ -369,7 +402,14 @@ async def analyze_step(
             )
         except Exception:
             logger.exception("analysis_persist_failed step=%s", step_id)
-            await _record_failure(engine, step_id, attempt_id, attempts, ANALYSIS_ERROR)
+            await _record_failure(
+                engine,
+                step_id,
+                attempt_id,
+                attempts,
+                ANALYSIS_ERROR,
+                request_id=request_id,
+            )
         return True
 
     request = _build_request(step, evidences, resolved_scope)

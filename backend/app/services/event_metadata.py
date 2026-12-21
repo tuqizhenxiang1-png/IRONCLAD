@@ -75,7 +75,7 @@ FINDING_REASON_CODES: Final[frozenset[str]] = frozenset(
 )
 ANALYSIS_STAGES: Final[frozenset[str]] = frozenset({"analysis"})
 ANALYSIS_REASONS: Final[frozenset[str]] = frozenset(
-    {"ANALYSIS_ERROR", "INVALID_OUTPUT", "TIMEOUT"}
+    {"ANALYSIS_ERROR", "INVALID_OUTPUT", "TIMEOUT", "SCOPE_VERSION_MISMATCH"}
 )
 
 _WORKER_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")

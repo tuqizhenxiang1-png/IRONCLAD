@@ -8,12 +8,14 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from app.ai.contract import AnalysisResult, ProposedFinding
 from app.ai.mock_ai import DeterministicMockAI, FailingMockAI, InvalidOutputMockAI
 from app.core.config import get_settings
 from app.orchestrator import analyze_pending_steps, analyze_step
 from app.services.assessment_service import create_assessment
+from app.services.event_metadata import validate_metadata
 from app.services.evidence_service import record_evidence
 from app.services.risk_service import DEFAULT_CVSS_VECTOR, cvss_base_score
 from app.services.scan_job_service import create_job
@@ -891,6 +893,116 @@ def test_scope_version_mismatch_marks_failed() -> None:
     async def scenario() -> None:
         env = await _setup(bump_scope_version=True)
         engine = _engine()
+        req_id = "req-scope-version-mismatch-1"
+        try:
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine,
+                    env["step_id"],
+                    scope=None,
+                    client=client,
+                    request_id=req_id,
+                )
+                is True
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 1
+            assert state[2] is not None
+            assert state[3] is True
+            assert await _findings(env["step_id"]) == []
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT metadata->>'reason', request_id "
+                            "FROM scan_job_events "
+                            "WHERE job_id = :jid AND event_type = 'analysis_failed'"
+                        ),
+                        {"jid": env["job_id"]},
+                    )
+                ).one()
+            assert row[0] == "SCOPE_VERSION_MISMATCH"
+            assert row[1] == req_id
+            assert "finding_evaluated" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_scope_version_mismatch_reason_passes_validation() -> None:
+    result = validate_metadata(
+        "analysis_failed",
+        {"stage": "analysis", "reason": "SCOPE_VERSION_MISMATCH", "attempts": 1},
+    )
+    assert result["reason"] == "SCOPE_VERSION_MISMATCH"
+
+
+def test_context_runtime_error_is_analysis_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        env = await _setup()
+        engine = _engine()
+        req_id = "req-context-runtime-1"
+
+        async def broken_context(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("scan_job missing")
+
+        monkeypatch.setattr("app.orchestrator._load_context", broken_context)
+        try:
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine,
+                    env["step_id"],
+                    scope=None,
+                    client=client,
+                    request_id=req_id,
+                )
+                is True
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 1
+            assert state[2] is not None
+            assert state[3] is True
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT metadata->>'reason', request_id "
+                            "FROM scan_job_events "
+                            "WHERE job_id = :jid AND event_type = 'analysis_failed'"
+                        ),
+                        {"jid": env["job_id"]},
+                    )
+                ).one()
+            assert row[0] == "ANALYSIS_ERROR"
+            assert row[1] == req_id
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_context_db_error_is_analysis_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        env = await _setup()
+        engine = _engine()
+
+        async def broken_db(*args: Any, **kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", {}, Exception("db down"))
+
+        monkeypatch.setattr("app.orchestrator._load_context", broken_db)
         try:
             client = _RecordingClient()
             assert (
@@ -905,7 +1017,6 @@ def test_scope_version_mismatch_marks_failed() -> None:
             assert state[1] == 1
             assert state[2] is not None
             assert state[3] is True
-            assert await _findings(env["step_id"]) == []
             async with pg_session() as owner:
                 reason = (
                     await owner.execute(
@@ -917,7 +1028,48 @@ def test_scope_version_mismatch_marks_failed() -> None:
                     )
                 ).scalar_one()
             assert reason == "ANALYSIS_ERROR"
-            assert "finding_evaluated" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_scope_invalid_json_is_analysis_error() -> None:
+    async def scenario() -> None:
+        env = await _setup()
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                await owner.execute(
+                    text("UPDATE scan_jobs SET scope = '{}'::jsonb WHERE id = :jid"),
+                    {"jid": env["job_id"]},
+                )
+                await owner.commit()
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine, env["step_id"], scope=None, client=client
+                )
+                is True
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 1
+            assert state[2] is not None
+            assert state[3] is True
+            async with pg_session() as owner:
+                reason = (
+                    await owner.execute(
+                        text(
+                            "SELECT metadata->>'reason' FROM scan_job_events "
+                            "WHERE job_id = :jid AND event_type = 'analysis_failed'"
+                        ),
+                        {"jid": env["job_id"]},
+                    )
+                ).scalar_one()
+            assert reason == "ANALYSIS_ERROR"
         finally:
             await engine.dispose()
             await _cleanup(env)
