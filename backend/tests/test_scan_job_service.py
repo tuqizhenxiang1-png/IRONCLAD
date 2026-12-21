@@ -819,33 +819,37 @@ def test_concurrent_progress_does_not_regress() -> None:
                     except ProgressRegressionError:
                         return -1
 
-        results = await asyncio.gather(bump(30), bump(70))
-        assert 70 in results
+        try:
+            results = await asyncio.gather(bump(30), bump(70))
+            assert 70 in results
 
-        async with pg_session() as check:
-            row = await check.get(ScanJob, job.id)
-            assert row is not None
-            assert row.progress == 70
+            async with pg_session() as check:
+                row = await check.get(ScanJob, job.id)
+                assert row is not None
+                assert row.progress == 70
 
-            values = (
-                await check.execute(
-                    select(ScanJobEvent.event_metadata).where(
-                        ScanJobEvent.job_id == job.id,
-                        ScanJobEvent.event_type == "progress_updated",
+                values = (
+                    await check.execute(
+                        select(ScanJobEvent.event_metadata).where(
+                            ScanJobEvent.job_id == job.id,
+                            ScanJobEvent.event_type == "progress_updated",
+                        )
                     )
-                )
-            ).scalars().all()
-            progresses = [item["progress"] for item in values]
+                ).scalars().all()
+                progresses = [item["progress"] for item in values]
 
-            # 成功した更新だけがイベント化される
-            assert len(progresses) == sum(1 for r in results if r != -1)
-            # 後退して弾かれた更新は行もイベントも残さない
-            assert progresses.count(70) == 1
-            assert set(progresses) <= {30, 70}
-            # 30 が通ったなら 70 も通っている（小さい値が後勝ちしない）
-            if 30 in results:
-                assert progresses.count(30) == 1
-                await purge_host(check, host)
+                # 成功した更新だけがイベント化される
+                assert len(progresses) == sum(1 for r in results if r != -1)
+                # 後退して弾かれた更新は行もイベントも残さない
+                assert progresses.count(70) == 1
+                assert set(progresses) <= {30, 70}
+                # 30 が通ったなら 70 も通っている（小さい値が後勝ちしない）
+                if 30 in results:
+                    assert progresses.count(30) == 1
+        finally:
+            # 30 が後退で弾かれた回・アサート失敗時も残存させない
+            async with pg_session() as cleanup:
+                await purge_host(cleanup, host)
 
     run_pg(scenario)
 
