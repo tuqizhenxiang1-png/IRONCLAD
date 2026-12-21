@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from typing import Any
 
@@ -82,6 +83,7 @@ async def _setup(
     with_evidence: bool = True,
     evidence_payloads: list[dict[str, Any]] | None = None,
     bump_scope_version: bool = False,
+    scope_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     host = new_host()
     org = get_settings().organization_id
@@ -114,13 +116,14 @@ async def _setup(
                 text(
                     "INSERT INTO execution_steps ("
                     "assessment_id, scan_job_id, step_index, tool_id, proposal_hash, "
-                    "tool_input, tier, scope_version, state, updated_at, "
+                    "tool_input, tier, scope_version, scope_snapshot, state, updated_at, "
                     "gate_decision, execution_status, achieved_capability, "
                     "analysis_state, analysis_attempts, analysis_started_at, "
                     "analysis_finished_at"
                     ") VALUES ("
                     ":aid, :jid, 1, 'http_fetch', :ph, "
-                    ":ti, 1, 1, 'succeeded', now(), 'allowed', 'success', 'passive', "
+                    ":ti, 1, 1, CAST(:ss AS jsonb), 'succeeded', now(), 'allowed', "
+                    "'success', 'passive', "
                     f":st, :att, {started_expr}, {finished_expr}"
                     ") RETURNING id"
                 ),
@@ -129,6 +132,9 @@ async def _setup(
                     "jid": job.id,
                     "ph": uuid.uuid4().hex,
                     "ti": f'{{"method": "GET", "target_url": "https://{host}/"}}',
+                    "ss": json.dumps(scope_snapshot)
+                    if scope_snapshot is not None
+                    else None,
                     "st": analysis_state,
                     "att": analysis_attempts,
                 },
@@ -1075,6 +1081,100 @@ def test_scope_invalid_json_is_analysis_error() -> None:
             await _cleanup(env)
 
     run_pg(scenario)
+
+
+def test_recovery_uses_scope_snapshot_when_present() -> None:
+    async def scenario() -> None:
+        snap = (
+            build_scope(new_host())
+            .model_copy(update={"allowed_ports": (8443,)})
+            .to_json_dict()
+        )
+        env = await _setup(bump_scope_version=True, scope_snapshot=snap)
+        engine = _engine()
+        try:
+            other_scope = (
+                build_scope(env["host"])
+                .model_copy(update={"allowed_ports": (8080,)})
+                .to_json_dict()
+            )
+            async with pg_session() as owner:
+                await owner.execute(
+                    text(
+                        "UPDATE scan_jobs SET scope = CAST(:sc AS jsonb) WHERE id = :jid"
+                    ),
+                    {"sc": json.dumps(other_scope), "jid": env["job_id"]},
+                )
+                await owner.commit()
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine, env["step_id"], scope=None, client=client
+                )
+                is True
+            )
+            assert len(client.requests) == 1
+            assert client.requests[0].allowed_ports == (8443,)
+            assert (await _state(env["step_id"]))[0] == "done"
+            assert "analysis_failed" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_invalid_scope_snapshot_marks_failed() -> None:
+    async def scenario() -> None:
+        env = await _setup(scope_snapshot={})
+        engine = _engine()
+        req_id = "req-scope-snapshot-invalid-1"
+        try:
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine,
+                    env["step_id"],
+                    scope=None,
+                    client=client,
+                    request_id=req_id,
+                )
+                is True
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 1
+            assert state[2] is not None
+            assert state[3] is True
+            assert await _findings(env["step_id"]) == []
+            async with pg_session() as owner:
+                row = (
+                    await owner.execute(
+                        text(
+                            "SELECT metadata->>'reason', request_id "
+                            "FROM scan_job_events "
+                            "WHERE job_id = :jid AND event_type = 'analysis_failed'"
+                        ),
+                        {"jid": env["job_id"]},
+                    )
+                ).one()
+            assert row[0] == "SCOPE_SNAPSHOT_INVALID"
+            assert row[1] == req_id
+            assert "finding_evaluated" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_scope_snapshot_invalid_reason_passes_validation() -> None:
+    result = validate_metadata(
+        "analysis_failed",
+        {"stage": "analysis", "reason": "SCOPE_SNAPSHOT_INVALID", "attempts": 1},
+    )
+    assert result["reason"] == "SCOPE_SNAPSHOT_INVALID"
 
 
 def test_empty_evidence_marks_done_without_calling_client() -> None:

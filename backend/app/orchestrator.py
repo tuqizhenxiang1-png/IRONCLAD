@@ -47,6 +47,7 @@ INVALID_OUTPUT = "INVALID_OUTPUT"
 TIMEOUT = "TIMEOUT"
 ANALYSIS_ERROR = "ANALYSIS_ERROR"
 SCOPE_VERSION_MISMATCH = "SCOPE_VERSION_MISMATCH"
+SCOPE_SNAPSHOT_INVALID = "SCOPE_SNAPSHOT_INVALID"
 
 
 class ScopeVersionMismatchError(RuntimeError):
@@ -54,6 +55,14 @@ class ScopeVersionMismatchError(RuntimeError):
 
     決定論的な不整合。同一入力で再試行しても解消しない。
     """
+
+
+class SnapshotInvalidError(RuntimeError):
+    """execution_steps.scope_snapshot が復元できない。
+
+    決定論的な不整合。scope モデルの変更などで起こり得る。
+    """
+
 
 # 定数のみを埋め込むため f-string でよい。CAS は 1 文で原子化する。
 _CLAIM_SQL = text(
@@ -155,7 +164,10 @@ async def _lock_fenced(
 async def _load_context(
     engine: AsyncEngine, step_id: uuid.UUID, scope: ScopeSnapshot | None
 ) -> tuple[ExecutionStep, list[Evidence], ScopeSnapshot] | None:
-    """解析に必要な行を読む。DB トランザクションは AI 呼出前に閉じる。"""
+    """解析に必要な行を読む。DB トランザクションは AI 呼出前に閉じる。
+
+    snapshot は Recovery の解析専用。実行許可判定には使わない。
+    """
     async with AsyncSession(engine) as session:
         step = await session.scalar(
             select(ExecutionStep).where(ExecutionStep.id == step_id)
@@ -173,17 +185,25 @@ async def _load_context(
         )
         resolved = scope
         if resolved is None:
-            job = await session.scalar(
-                select(ScanJob).where(ScanJob.id == step.scan_job_id)
-            )
-            if job is None:
-                raise RuntimeError(f"scan_job missing for step {step_id}")
-            if job.scope_version != step.scope_version:
-                raise ScopeVersionMismatchError(
-                    f"scope_version mismatch step={step.scope_version} "
-                    f"job={job.scope_version}"
+            if step.scope_snapshot is not None:
+                try:
+                    resolved = ScopeSnapshot.model_validate(step.scope_snapshot)
+                except Exception as exc:
+                    raise SnapshotInvalidError(
+                        f"invalid scope_snapshot on step {step_id}"
+                    ) from exc
+            else:
+                job = await session.scalar(
+                    select(ScanJob).where(ScanJob.id == step.scan_job_id)
                 )
-            resolved = ScopeSnapshot.model_validate(job.scope)
+                if job is None:
+                    raise RuntimeError(f"scan_job missing for step {step_id}")
+                if job.scope_version != step.scope_version:
+                    raise ScopeVersionMismatchError(
+                        f"scope_version mismatch step={step.scope_version} "
+                        f"job={job.scope_version}"
+                    )
+                resolved = ScopeSnapshot.model_validate(job.scope)
     return step, evidences, resolved
 
 
@@ -367,6 +387,21 @@ async def analyze_step(
             attempt_id,
             attempts,
             SCOPE_VERSION_MISMATCH,
+            request_id=request_id,
+        )
+        return True
+    except SnapshotInvalidError:
+        logger.warning(
+            "analysis_scope_snapshot_invalid step=%s request_id=%s",
+            step_id,
+            request_id,
+        )
+        await _record_failure(
+            engine,
+            step_id,
+            attempt_id,
+            attempts,
+            SCOPE_SNAPSHOT_INVALID,
             request_id=request_id,
         )
         return True
