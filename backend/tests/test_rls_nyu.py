@@ -447,3 +447,21 @@ def test_app_readonly_is_denied_on_new_tables() -> None:
                 await readonly.rollback()
 
     run_pg(scenario)
+
+
+def test_standard_roles_have_no_ddl_privileges() -> None:
+    """Supabase 標準ロールに DDL 系の余剰権限が付いていない。"""
+
+    async def scenario() -> None:
+        async with pg_session() as s:
+            for role in ("anon", "authenticated", "service_role"):
+                for priv in ("TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"):
+                    allowed = await s.scalar(
+                        text(
+                            "SELECT has_table_privilege(:r, 'public.assessments', :p)"
+                        ),
+                        {"r": role, "p": priv},
+                    )
+                    assert allowed is False, (role, priv)
+
+    run_pg(scenario)
