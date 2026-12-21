@@ -360,9 +360,10 @@ def test_dispatcher_records_allowed_execution_step() -> None:
                 )
                 await session.commit()
 
+            run_scope = _scope(host)
             adapter = CountingAdapter()
             d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
-            outcome = await d.run(job, _scope(host), _noop_update, asyncio.Event())
+            outcome = await d.run(job, run_scope, _noop_update, asyncio.Event())
 
             assert adapter.calls == 1
             assert outcome.execution_step_id is not None
@@ -383,6 +384,7 @@ def test_dispatcher_records_allowed_execution_step() -> None:
             assert step.started_at is not None
             assert step.finished_at is None
             assert step.execution_status is None
+            assert step.scope_snapshot == run_scope.to_json_dict()
             assert len(step.proposal_hash) == 64
             assert all(c in "0123456789abcdef" for c in step.proposal_hash)
             assert step.tool_input == {
@@ -444,6 +446,7 @@ def test_dispatcher_records_rejected_step_without_bumping_step_count(case: str) 
             assert step.step_index == 1
             assert step.started_at is None
             assert step.finished_at is not None
+            assert step.scope_snapshot == run_scope.to_json_dict()
         finally:
             await _cleanup_linked(host, aid)
             await engine.dispose()
@@ -467,10 +470,11 @@ def test_dispatcher_step_limit_records_rejected_step_and_event() -> None:
                 )
                 await session.commit()
 
+            run_scope = _scope(host)
             adapter = CountingAdapter()
             d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
             with pytest.raises(ScanFailure, match="gate:step_limit"):
-                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+                await d.run(job, run_scope, _noop_update, asyncio.Event())
             assert adapter.calls == 0
 
             async with AsyncSession(engine) as session:
@@ -498,6 +502,7 @@ def test_dispatcher_step_limit_records_rejected_step_and_event() -> None:
             assert steps[0].gate_decision == "rejected"
             assert steps[0].gate_reason == "step_limit"
             assert steps[0].ticket_id is None
+            assert steps[0].scope_snapshot == run_scope.to_json_dict()
             assert len(rejections) == 1
             assert rejections[0].event_metadata["reason"] == "step_limit"
         finally:
@@ -802,6 +807,7 @@ def test_dispatcher_late_rejection_records_step_and_event(
             assert steps[0].gate_decision == "rejected"
             assert steps[0].gate_reason == case
             assert steps[0].ticket_id is None
+            assert steps[0].scope_snapshot == scope.to_json_dict()
             assert len(rejections) == 1
             assert rejections[0].event_metadata["reason"] == case
         finally:
@@ -838,10 +844,11 @@ def test_dispatcher_requests_approval_and_resumes_after_approve() -> None:
                 job = await _set_running_lease(session, job)
                 await session.commit()
 
+            run_scope = _scope(host)
             adapter = CountingAdapter()
             d = Dispatcher(engine, gate=_healthy_gate(), adapter=adapter)
             with pytest.raises(ApprovalRequired) as exc_info:
-                await d.run(job, _scope(host), _noop_update, asyncio.Event())
+                await d.run(job, run_scope, _noop_update, asyncio.Event())
             step_id = exc_info.value.step_id
             assert adapter.calls == 0
 
@@ -866,6 +873,7 @@ def test_dispatcher_requests_approval_and_resumes_after_approve() -> None:
             assert step_row.gate_decision == "approval_required"
             assert step_row.achieved_capability == "none"
             assert step_row.ticket_id is None
+            assert step_row.scope_snapshot == run_scope.to_json_dict()
             assert len(req_events) == 1
             assert req_events[0].event_metadata["execution_step_id"] == str(step_id)
 
@@ -880,7 +888,7 @@ def test_dispatcher_requests_approval_and_resumes_after_approve() -> None:
                 resumed_job = await _set_running_lease(session, resumed_job)
                 await session.commit()
 
-            outcome = await d.run(resumed_job, _scope(host), _noop_update, asyncio.Event())
+            outcome = await d.run(resumed_job, run_scope, _noop_update, asyncio.Event())
             assert adapter.calls == 1
             assert outcome.execution_step_id == step_id
 
@@ -899,6 +907,8 @@ def test_dispatcher_requests_approval_and_resumes_after_approve() -> None:
             assert step_after.achieved_capability == "passive"
             assert step_after.ticket_id is not None
             assert step_after.started_at is not None
+            assert step_after.scope_snapshot == step_row.scope_snapshot
+            assert step_after.scope_snapshot == run_scope.to_json_dict()
         finally:
             await _cleanup_linked(host, aid)
             await engine.dispose()

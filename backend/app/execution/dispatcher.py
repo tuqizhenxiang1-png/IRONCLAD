@@ -114,6 +114,7 @@ class Dispatcher:
                         step_index=job.step_count + 1,
                         method=method,
                         target=target,
+                        scope_snapshot=scope.to_json_dict(),
                         verdict=Verdict.REJECTED.value,
                         reason=Reason.STOPPED.value,
                         ticket_id=None,
@@ -161,6 +162,7 @@ class Dispatcher:
                         step_index=job.step_count + 1,
                         method=method,
                         target=target,
+                        scope_snapshot=scope.to_json_dict(),
                         reason=decision.reason.value,
                     )
                     await transition_job(
@@ -192,6 +194,7 @@ class Dispatcher:
                             step_index=job.step_count + 1,
                             method=method,
                             target=target,
+                            scope_snapshot=scope.to_json_dict(),
                             verdict=decision.verdict.value,
                             reason=decision.reason.value,
                             ticket_id=None,
@@ -234,6 +237,7 @@ class Dispatcher:
                     tool,
                     method,
                     target,
+                    scope,
                     reason="cost_limit",
                     resumed_step_id=resumed_step_id,
                 )
@@ -247,6 +251,7 @@ class Dispatcher:
                     tool,
                     method,
                     target,
+                    scope,
                     reason="step_limit",
                     resumed_step_id=resumed_step_id,
                 )
@@ -261,6 +266,7 @@ class Dispatcher:
                     tool,
                     method,
                     target,
+                    scope,
                     reason="replay",
                     resumed_step_id=resumed_step_id,
                 )
@@ -283,6 +289,7 @@ class Dispatcher:
                     step_index=step_index,
                     method=method,
                     target=target,
+                    scope_snapshot=scope.to_json_dict(),
                     verdict=Verdict.ALLOWED.value,
                     reason=Reason.OK.value,
                     ticket_id=claims.ticket_id,
@@ -420,6 +427,7 @@ class Dispatcher:
         tool: Any,
         method: str,
         target: Any,
+        scope: Any,
         *,
         reason: str,
         resumed_step_id: uuid.UUID | None = None,
@@ -445,6 +453,7 @@ class Dispatcher:
                     step_index=job.step_count + 1,
                     method=method,
                     target=target,
+                    scope_snapshot=scope.to_json_dict(),
                     verdict=Verdict.REJECTED.value,
                     reason=reason,
                     ticket_id=None,

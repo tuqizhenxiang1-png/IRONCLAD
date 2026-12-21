@@ -59,6 +59,7 @@ async def insert_step(
     verdict: str,
     reason: str,
     ticket_id: uuid.UUID | None,
+    scope_snapshot: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     now = _now()
     allowed = verdict == "allowed"
@@ -77,6 +78,7 @@ async def insert_step(
         tool_input=tool_input,
         tier=tool.operation_tier,
         scope_version=job.scope_version,
+        scope_snapshot=scope_snapshot,
         state="running" if allowed else "rejected",
         updated_at=now,
         started_at=now if allowed else None,
@@ -103,6 +105,7 @@ async def insert_awaiting_step(
     method: str,
     target: Any,
     reason: str,
+    scope_snapshot: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     """承認待ち（awaiting_approval）ステップを作成する。
 
@@ -124,6 +127,7 @@ async def insert_awaiting_step(
         tool_input=tool_input,
         tier=tool.operation_tier,
         scope_version=job.scope_version,
+        scope_snapshot=scope_snapshot,
         state="awaiting_approval",
         updated_at=now,
         started_at=None,
