@@ -895,7 +895,7 @@ def test_recovery_restores_scope_from_job() -> None:
     run_pg(scenario)
 
 
-def test_scope_version_mismatch_marks_failed() -> None:
+def test_scope_version_mismatch_marks_skipped() -> None:
     async def scenario() -> None:
         env = await _setup(bump_scope_version=True)
         engine = _engine()
@@ -914,12 +914,21 @@ def test_scope_version_mismatch_marks_failed() -> None:
             )
             assert client.requests == []
             state = await _state(env["step_id"])
-            assert state[0] == "failed"
+            assert state[0] == "skipped"
             assert state[1] == 1
             assert state[2] is not None
             assert state[3] is True
             assert await _findings(env["step_id"]) == []
             async with pg_session() as owner:
+                exec_cols = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status FROM execution_steps "
+                            "WHERE id = :sid"
+                        ),
+                        {"sid": env["step_id"]},
+                    )
+                ).one()
                 row = (
                     await owner.execute(
                         text(
@@ -930,6 +939,7 @@ def test_scope_version_mismatch_marks_failed() -> None:
                         {"jid": env["job_id"]},
                     )
                 ).one()
+            assert exec_cols == ("succeeded", "success")
             assert row[0] == "SCOPE_VERSION_MISMATCH"
             assert row[1] == req_id
             assert "finding_evaluated" not in await _events(env["job_id"])
@@ -1124,7 +1134,7 @@ def test_recovery_uses_scope_snapshot_when_present() -> None:
     run_pg(scenario)
 
 
-def test_invalid_scope_snapshot_marks_failed() -> None:
+def test_invalid_scope_snapshot_marks_skipped() -> None:
     async def scenario() -> None:
         env = await _setup(scope_snapshot={})
         engine = _engine()
@@ -1143,12 +1153,21 @@ def test_invalid_scope_snapshot_marks_failed() -> None:
             )
             assert client.requests == []
             state = await _state(env["step_id"])
-            assert state[0] == "failed"
+            assert state[0] == "skipped"
             assert state[1] == 1
             assert state[2] is not None
             assert state[3] is True
             assert await _findings(env["step_id"]) == []
             async with pg_session() as owner:
+                exec_cols = (
+                    await owner.execute(
+                        text(
+                            "SELECT state, execution_status FROM execution_steps "
+                            "WHERE id = :sid"
+                        ),
+                        {"sid": env["step_id"]},
+                    )
+                ).one()
                 row = (
                     await owner.execute(
                         text(
@@ -1159,9 +1178,101 @@ def test_invalid_scope_snapshot_marks_failed() -> None:
                         {"jid": env["job_id"]},
                     )
                 ).one()
+            assert exec_cols == ("succeeded", "success")
             assert row[0] == "SCOPE_SNAPSHOT_INVALID"
             assert row[1] == req_id
             assert "finding_evaluated" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_skipped_step_is_not_claimed() -> None:
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="skipped", analysis_attempts=1, finished_ago=9999
+        )
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            assert (
+                await analyze_step(engine, env["step_id"], client=client) is False
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "skipped"
+            assert state[1] == 1
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_skipped_step_is_not_recovered() -> None:
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="skipped", analysis_attempts=1, finished_ago=9999
+        )
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            processed = await analyze_pending_steps(engine, client=client, limit=5)
+            assert processed == 0
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "skipped"
+            assert state[1] == 1
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+def test_stale_attempt_does_not_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """claim 後に別ワーカーが所有権を奪った場合、旧 attempt の _record_skip は no-op。"""
+    import app.orchestrator as orchestrator_mod
+
+    orig_load_context = orchestrator_mod._load_context
+
+    async def scenario() -> None:
+        env = await _setup(bump_scope_version=True)
+        engine = _engine()
+        stolen = uuid.uuid4()
+
+        async def stealing_load_context(
+            eng: Any, step_id: uuid.UUID, scope: Any
+        ) -> Any:
+            async with pg_session() as owner:
+                await owner.execute(
+                    text(
+                        "UPDATE execution_steps SET analysis_attempt_id = :att, "
+                        "analysis_state = 'running' WHERE id = :sid"
+                    ),
+                    {"att": stolen, "sid": env["step_id"]},
+                )
+                await owner.commit()
+            return await orig_load_context(eng, step_id, scope)
+
+        monkeypatch.setattr("app.orchestrator._load_context", stealing_load_context)
+        try:
+            client = _RecordingClient()
+            assert (
+                await analyze_step(
+                    engine, env["step_id"], scope=None, client=client
+                )
+                is True
+            )
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "running"
+            assert state[2] == stolen
+            assert "analysis_failed" not in await _events(env["job_id"])
         finally:
             await engine.dispose()
             await _cleanup(env)

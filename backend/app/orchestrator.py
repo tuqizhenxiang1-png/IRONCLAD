@@ -120,6 +120,16 @@ _FAIL_SQL = text(
     """
 )
 
+_SKIP_SQL = text(
+    """
+    UPDATE execution_steps
+       SET analysis_state = 'skipped',
+           analysis_finished_at = now(),
+           updated_at = now()
+     WHERE id = :step_id
+    """
+)
+
 _DONE_SQL = text(
     """
     UPDATE execution_steps
@@ -237,23 +247,24 @@ def _build_request(
     )
 
 
-async def _record_failure(
+async def _record_terminal(
     engine: AsyncEngine,
     step_id: uuid.UUID,
     attempt_id: uuid.UUID,
     attempts: int,
     reason: str,
     *,
+    state_sql: Any,
     request_id: str | None = None,
 ) -> None:
-    """fenced で failed を記録する。失敗しても例外を外へ出さない。"""
+    """fenced で終端状態を記録する。失敗しても例外を外へ出さない。"""
     try:
         async with AsyncSession(engine, expire_on_commit=False) as session:
             step = await _lock_fenced(session, step_id, attempt_id)
             if step is None:
                 await session.rollback()
                 return
-            await session.execute(_FAIL_SQL, {"step_id": step_id})
+            await session.execute(state_sql, {"step_id": step_id})
             if step.scan_job_id is None:
                 await session.commit()
                 return
@@ -276,6 +287,48 @@ async def _record_failure(
             await session.commit()
     except Exception:
         logger.exception("analysis_failure_record_failed step=%s", step_id)
+
+
+async def _record_failure(
+    engine: AsyncEngine,
+    step_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    attempts: int,
+    reason: str,
+    *,
+    request_id: str | None = None,
+) -> None:
+    """fenced で failed を記録する。"""
+    await _record_terminal(
+        engine,
+        step_id,
+        attempt_id,
+        attempts,
+        reason,
+        state_sql=_FAIL_SQL,
+        request_id=request_id,
+    )
+
+
+async def _record_skip(
+    engine: AsyncEngine,
+    step_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    attempts: int,
+    reason: str,
+    *,
+    request_id: str | None = None,
+) -> None:
+    """決定論的な失敗を fenced で skipped に終端化する。再試行しない。"""
+    await _record_terminal(
+        engine,
+        step_id,
+        attempt_id,
+        attempts,
+        reason,
+        state_sql=_SKIP_SQL,
+        request_id=request_id,
+    )
 
 
 def _risk_for(
@@ -381,7 +434,7 @@ async def analyze_step(
             step_id,
             request_id,
         )
-        await _record_failure(
+        await _record_skip(
             engine,
             step_id,
             attempt_id,
@@ -396,7 +449,7 @@ async def analyze_step(
             step_id,
             request_id,
         )
-        await _record_failure(
+        await _record_skip(
             engine,
             step_id,
             attempt_id,
