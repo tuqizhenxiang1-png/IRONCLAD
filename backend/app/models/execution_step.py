@@ -93,6 +93,11 @@ class ExecutionStep(Base):
     tool_input: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     tier: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     scope_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        doc="作成時点の Scope の凍結コピー。Recovery の解析専用で、実行許可判定には使わない。",
+    )
     state: Mapped[str] = mapped_column(
         EXECUTION_STEP_STATE_ENUM, nullable=False, server_default=text("'pending'")
     )

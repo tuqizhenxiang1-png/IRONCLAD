@@ -364,6 +364,7 @@ def test_app_worker_has_no_table_level_update() -> None:
         "tool_input",
         "tier",
         "scope_version",
+        "scope_snapshot",
         "created_at",
         "tool_version",
     )
