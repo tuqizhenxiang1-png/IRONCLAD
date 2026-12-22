@@ -246,6 +246,7 @@ def test_create_job_rejects_host_outside_scope() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_create_job_rejects_invalid_profile() -> None:
     async def scenario() -> None:
         async with pg_session() as session:

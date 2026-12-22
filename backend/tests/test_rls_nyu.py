@@ -582,6 +582,7 @@ def test_app_readonly_is_denied_on_new_tables() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_standard_roles_have_no_ddl_privileges() -> None:
     """Supabase 標準ロールに DDL 系の余剰権限が付いていない。"""
 

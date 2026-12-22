@@ -260,6 +260,7 @@ def _engine():
 # --- Claim / CAS ---
 
 
+@pytest.mark.integration
 def test_claims_pending_and_persists_confirmed() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -288,6 +289,7 @@ def test_claims_pending_and_persists_confirmed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_multiple_evidences_aggregated_into_single_request() -> None:
     """複数 Evidence が 1 つの AnalysisRequest に集約され、全件が Finding にリンクされる。"""
 
@@ -366,6 +368,7 @@ def test_multiple_evidences_aggregated_into_single_request() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_multiple_findings_are_all_persisted() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -389,6 +392,7 @@ def test_multiple_findings_are_all_persisted() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_invalid_cvss_vector_falls_back_to_default() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -420,6 +424,7 @@ def test_invalid_cvss_vector_falls_back_to_default() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_fresh_running_step_is_not_claimed() -> None:
     async def scenario() -> None:
         env = await _setup(analysis_state="running", analysis_attempts=1, started_ago=0)
@@ -436,6 +441,7 @@ def test_fresh_running_step_is_not_claimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_stale_running_step_is_reclaimed() -> None:
     async def scenario() -> None:
         env = await _setup(analysis_state="running", analysis_attempts=1, started_ago=121)
@@ -453,6 +459,7 @@ def test_stale_running_step_is_reclaimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_failed_step_waits_for_cooldown() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -474,6 +481,7 @@ def test_failed_step_waits_for_cooldown() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_failed_step_recent_failure_is_not_reclaimed() -> None:
     """started_at が古くても、失敗直後なら再取得しない。"""
 
@@ -497,6 +505,7 @@ def test_failed_step_recent_failure_is_not_reclaimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_failed_step_old_failure_is_reclaimed() -> None:
     """started_at が新しくても、失敗から 600 秒経過していれば再取得する。"""
 
@@ -523,6 +532,7 @@ def test_failed_step_old_failure_is_reclaimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_failed_step_reclaimed_after_cooldown() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -548,6 +558,7 @@ def test_failed_step_reclaimed_after_cooldown() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_done_step_is_not_reclaimed() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -566,6 +577,7 @@ def test_done_step_is_not_reclaimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_attempts_exhausted_is_not_claimed() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -587,6 +599,7 @@ def test_attempts_exhausted_is_not_claimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_null_client_returns_false_without_touching() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -604,6 +617,7 @@ def test_null_client_returns_false_without_touching() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_concurrent_claim_allows_only_one_worker() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -627,6 +641,7 @@ def test_concurrent_claim_allows_only_one_worker() -> None:
 # --- Fencing ---
 
 
+@pytest.mark.integration
 def test_stale_attempt_writes_nothing() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -659,6 +674,7 @@ def test_stale_attempt_writes_nothing() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_stale_attempt_does_not_record_failure() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -693,6 +709,7 @@ def test_stale_attempt_does_not_record_failure() -> None:
 # --- 失敗分類 ---
 
 
+@pytest.mark.integration
 def test_invalid_output_marks_failed() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -723,6 +740,7 @@ def test_invalid_output_marks_failed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_timeout_marks_failed() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -755,6 +773,7 @@ def test_timeout_marks_failed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_unexpected_error_marks_failed() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -784,6 +803,7 @@ def test_unexpected_error_marks_failed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_failure_event_carries_attempts() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -808,6 +828,7 @@ def test_failure_event_carries_attempts() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_persist_error_records_analysis_error_without_leaving_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -853,6 +874,7 @@ def test_persist_error_records_analysis_error_without_leaving_running(
 # --- scope 経路 / 空 Evidence ---
 
 
+@pytest.mark.integration
 def test_local_scope_used_without_reloading_job() -> None:
     """通常経路: ローカル scope を渡した場合は job.scope_version が変化していてもローカル値を使う。"""
 
@@ -879,6 +901,7 @@ def test_local_scope_used_without_reloading_job() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_recovery_restores_scope_from_job() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -895,6 +918,7 @@ def test_recovery_restores_scope_from_job() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_scope_version_mismatch_marks_skipped() -> None:
     async def scenario() -> None:
         env = await _setup(bump_scope_version=True)
@@ -958,6 +982,7 @@ def test_scope_version_mismatch_reason_passes_validation() -> None:
     assert result["reason"] == "SCOPE_VERSION_MISMATCH"
 
 
+@pytest.mark.integration
 def test_context_runtime_error_is_analysis_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1008,6 +1033,7 @@ def test_context_runtime_error_is_analysis_error(
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_context_db_error_is_analysis_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1051,6 +1077,7 @@ def test_context_db_error_is_analysis_error(
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_scope_invalid_json_is_analysis_error() -> None:
     async def scenario() -> None:
         env = await _setup()
@@ -1093,6 +1120,7 @@ def test_scope_invalid_json_is_analysis_error() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_recovery_uses_scope_snapshot_when_present() -> None:
     async def scenario() -> None:
         snap = (
@@ -1134,6 +1162,7 @@ def test_recovery_uses_scope_snapshot_when_present() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_invalid_scope_snapshot_marks_skipped() -> None:
     async def scenario() -> None:
         env = await _setup(scope_snapshot={})
@@ -1189,6 +1218,7 @@ def test_invalid_scope_snapshot_marks_skipped() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_skipped_step_is_not_claimed() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -1211,6 +1241,7 @@ def test_skipped_step_is_not_claimed() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_skipped_step_is_not_recovered() -> None:
     async def scenario() -> None:
         env = await _setup(
@@ -1232,6 +1263,7 @@ def test_skipped_step_is_not_recovered() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_stale_attempt_does_not_skip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1288,6 +1320,7 @@ def test_scope_snapshot_invalid_reason_passes_validation() -> None:
     assert result["reason"] == "SCOPE_SNAPSHOT_INVALID"
 
 
+@pytest.mark.integration
 def test_empty_evidence_marks_done_without_calling_client() -> None:
     async def scenario() -> None:
         env = await _setup(with_evidence=False)
@@ -1308,6 +1341,7 @@ def test_empty_evidence_marks_done_without_calling_client() -> None:
 # --- Recovery 列挙 ---
 
 
+@pytest.mark.integration
 def test_pending_is_ordered_before_stale_running() -> None:
     async def scenario() -> None:
         running = await _setup(
@@ -1329,6 +1363,7 @@ def test_pending_is_ordered_before_stale_running() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_recovery_respects_limit() -> None:
     async def scenario() -> None:
         envs = [await _setup() for _ in range(3)]
@@ -1346,6 +1381,7 @@ def test_recovery_respects_limit() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_recovery_with_null_client_returns_zero() -> None:
     async def scenario() -> None:
         env = await _setup()

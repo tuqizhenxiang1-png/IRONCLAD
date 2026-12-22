@@ -1254,6 +1254,7 @@ def test_finding_candidate_rejects_extra_keys_in_risk_fields() -> None:
 # --- 36..41: 重複防止（ON CONFLICT）と NULL 経路 ---
 
 
+@pytest.mark.integration
 def test_created_defaults_to_true() -> None:
     async def scenario() -> None:
         env = await _setup_env()
@@ -1269,6 +1270,7 @@ def test_created_defaults_to_true() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_duplicate_step_and_cwe_returns_existing_without_event() -> None:
     async def scenario() -> None:
         env = await _setup_env()
@@ -1312,6 +1314,7 @@ def test_duplicate_step_and_cwe_returns_existing_without_event() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_duplicate_preserves_existing_verdict_and_references() -> None:
     """既存 Finding の verdict / reference_ids が変更済みでも今回算出値で上書きせず既存値を返す。"""
 
@@ -1352,6 +1355,7 @@ def test_duplicate_preserves_existing_verdict_and_references() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_duplicate_step_different_cwe_creates_second() -> None:
     async def scenario() -> None:
         env = await _setup_env()
@@ -1377,6 +1381,7 @@ def test_duplicate_step_different_cwe_creates_second() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_null_cwe_never_conflicts() -> None:
     async def scenario() -> None:
         env = await _setup_env()
@@ -1397,6 +1402,7 @@ def test_null_cwe_never_conflicts() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_unresolved_step_writes_null_execution_step_id() -> None:
     async def scenario() -> None:
         env = await _setup_env()

@@ -488,6 +488,7 @@ def test_event_failure_rolls_back_evidence(
     run_pg(scenario)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("kind", "source"),
     [
@@ -514,6 +515,7 @@ def test_invalid_kind_or_source_raises_value_error(kind: str, source: str) -> No
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_scan_job_id_without_fence_raises_value_error() -> None:
     async def scenario() -> None:
         async with pg_session() as session:
@@ -531,6 +533,7 @@ def test_scan_job_id_without_fence_raises_value_error() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_max_bytes_below_min_raises_value_error() -> None:
     async def scenario() -> None:
         async with pg_session() as session:
@@ -547,6 +550,7 @@ def test_max_bytes_below_min_raises_value_error() -> None:
     run_pg(scenario)
 
 
+@pytest.mark.integration
 def test_json_incompatible_payload_raises_type_error() -> None:
     async def scenario() -> None:
         async with pg_session() as session:
