@@ -80,3 +80,7 @@ class TargetResolutionError(ScanJobServiceError):
 
 class StopLockTimeoutError(ScanJobServiceError):
     """全体停止スイッチのロック取得がタイムアウトした。"""
+
+
+class ReevaluationLinkError(ValueError):
+    """再評価 Finding の関連付けが不正。"""

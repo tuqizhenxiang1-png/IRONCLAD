@@ -41,6 +41,7 @@ class ReevaluationState(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    SKIPPED = "skipped"
 
 
 class AnalysisReevaluation(Base):
@@ -50,6 +51,8 @@ class AnalysisReevaluation(Base):
     `reevaluation_seq` と `requested_scope_hash` を再評価世代・同一性の正とし、
     `requested_scope_version` は要求時点の参考監査列として扱う。
     `execution_steps.scan_job_id IS NULL` の行は複合 FK の対象とならず再評価対象外。
+    `skipped` は `SCOPE_SNAPSHOT_INVALID` 専用の終端で、`attempts` 据え置き・
+    `attempt_id = NULL`・active スロット非占有とする。
     """
 
     __tablename__ = "analysis_reevaluations"
@@ -141,7 +144,7 @@ class AnalysisReevaluation(Base):
             name="uq_analysis_reevaluations_id_step_assessment",
         ),
         CheckConstraint(
-            "state IN ('pending','running','completed','failed','cancelled')",
+            "state IN ('pending','running','completed','failed','cancelled','skipped')",
             name="state",
         ),
         CheckConstraint(

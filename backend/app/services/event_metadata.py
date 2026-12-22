@@ -231,6 +231,7 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
         "evidence_count": _int_range(1, 10_000),
         "linked_evidence_count": _int_range(0, 10_000),
         "reference_count": _int_range(0, 10_000),
+        "analysis_reevaluation_id": _short_string,
     },
     "analysis_failed": {
         "stage": _enum(ANALYSIS_STAGES),

@@ -28,6 +28,7 @@ from app.models.finding_evidence import FindingEvidence
 from app.models.kb_record import KbRecord
 from app.models.scan_job import ScanJob
 from app.models.tool_registry import ToolRegistry
+from app.services.errors import ReevaluationLinkError
 from app.services.event_metadata import ALLOWED_METADATA
 from app.services.event_service import append_event
 from app.services.evidence_service import _canonical_bytes
@@ -36,10 +37,13 @@ from app.services.risk_service import Confidence, CvssScore, EnvironmentalRisk
 # 条件 3 の比較専用マップ。他の箇所から参照しない。
 CAPABILITY_LEVEL: dict[str, int] = {"none": 0, "passive": 1, "active": 2}
 _ASSESSMENT_FK = "fk_findings_assessment_id_assessments"
-# uq_findings_step_cwe の部分 UNIQUE 述語。Migration と同一文字列を保つ。
+# uq_findings_step_cwe / uq_findings_reeval_cwe の部分 UNIQUE 述語。Migration と同一文字列を保つ。
 _DEDUP_PREDICATE = (
     "execution_step_id IS NOT NULL AND cwe_id IS NOT NULL "
     "AND analysis_reevaluation_id IS NULL"
+)
+_REEVAL_DEDUP_PREDICATE = (
+    "analysis_reevaluation_id IS NOT NULL AND cwe_id IS NOT NULL"
 )
 
 
@@ -69,6 +73,7 @@ class FindingCandidate(BaseModel):
     description: str
     evidence_ids: list[uuid.UUID] = Field(min_length=1)
     execution_step_id: uuid.UUID
+    analysis_reevaluation_id: uuid.UUID | None = None
     cwe_id: str | None = None
     achieved_capability: Literal["none", "passive", "active"] | None
     reference_ids: list[str] = Field(default_factory=list)
@@ -177,7 +182,8 @@ async def _persist(
 ) -> FindingEvaluation:
     """判定結果を永続化する。
 
-    重複判定キーは (execution_step_id, cwe_id)。部分 UNIQUE 述語と一致する
+    重複判定キーは初回解析が (execution_step_id, cwe_id)、再評価が
+    (analysis_reevaluation_id, cwe_id)。部分 UNIQUE 述語と一致する
     `index_elements` / `index_where` を明示し、競合しても例外でトランザクションを
     壊さず、同一トランザクション内で既存行を返す。
 
@@ -185,6 +191,18 @@ async def _persist(
     Finding は SAVEPOINT 外で残る。呼び出し側は commit=False で例外を受けた場合、
     必ず session.rollback() すること。
     """
+    if candidate.analysis_reevaluation_id is not None and resolved_step_id is None:
+        raise ReevaluationLinkError(
+            "analysis_reevaluation_id 指定時は resolved_step_id が必須"
+        )
+
+    if candidate.analysis_reevaluation_id is None:
+        index_elements = [Finding.execution_step_id, Finding.cwe_id]
+        index_where = text(_DEDUP_PREDICATE)
+    else:
+        index_elements = [Finding.analysis_reevaluation_id, Finding.cwe_id]
+        index_where = text(_REEVAL_DEDUP_PREDICATE)
+
     inserted_id: uuid.UUID | None = None
     existing: tuple[uuid.UUID, str, list[str]] | None = None
     try:
@@ -194,6 +212,7 @@ async def _persist(
                 .values(
                     assessment_id=candidate.assessment_id,
                     execution_step_id=resolved_step_id,
+                    analysis_reevaluation_id=candidate.analysis_reevaluation_id,
                     cwe_id=candidate.cwe_id,
                     title=candidate.title,
                     description=candidate.description,
@@ -206,23 +225,29 @@ async def _persist(
                     updated_at=_now(),
                 )
                 .on_conflict_do_nothing(
-                    index_elements=[Finding.execution_step_id, Finding.cwe_id],
-                    index_where=text(_DEDUP_PREDICATE),
+                    index_elements=index_elements,
+                    index_where=index_where,
                 )
                 .returning(Finding.id)
             )
             if inserted_id is None:
-                row = (
-                    await session.execute(
-                        select(
-                            Finding.id, Finding.verdict, Finding.reference_ids
-                        ).where(
-                            Finding.execution_step_id == resolved_step_id,
-                            Finding.cwe_id == candidate.cwe_id,
-                            Finding.analysis_reevaluation_id.is_(None),
-                        )
+                if candidate.analysis_reevaluation_id is None:
+                    dup_stmt = select(
+                        Finding.id, Finding.verdict, Finding.reference_ids
+                    ).where(
+                        Finding.execution_step_id == resolved_step_id,
+                        Finding.cwe_id == candidate.cwe_id,
+                        Finding.analysis_reevaluation_id.is_(None),
                     )
-                ).first()
+                else:
+                    dup_stmt = select(
+                        Finding.id, Finding.verdict, Finding.reference_ids
+                    ).where(
+                        Finding.analysis_reevaluation_id
+                        == candidate.analysis_reevaluation_id,
+                        Finding.cwe_id == candidate.cwe_id,
+                    )
+                row = (await session.execute(dup_stmt)).first()
                 if row is None:
                     raise RuntimeError(
                         "ON CONFLICT DO NOTHING returned no row and no duplicate"
@@ -267,6 +292,8 @@ async def _persist(
             "linked_evidence_count": len(linkable_evidence_ids),
             "reference_count": len(reference_ids),
         }
+        if candidate.analysis_reevaluation_id is not None:
+            raw["analysis_reevaluation_id"] = str(candidate.analysis_reevaluation_id)
         allowed_keys = ALLOWED_METADATA["finding_evaluated"].keys()
         metadata = {
             key: value
@@ -391,6 +418,10 @@ async def evaluate_finding(
         if step is not None and step.assessment_id == candidate.assessment_id
         else None
     )
+    if candidate.analysis_reevaluation_id is not None and resolved_step_id is None:
+        raise ReevaluationLinkError(
+            "analysis_reevaluation_id 指定時は resolved_step_id が必須"
+        )
 
     return await _persist(
         session,

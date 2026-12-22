@@ -210,7 +210,7 @@ def test_reevaluation_state_and_cancel_pair_checks() -> None:
             _org, aid, jid, sid = await _seed_step(host)
             async with pg_session() as owner:
                 for idx, st in enumerate(
-                    ("pending", "running", "completed", "failed"), start=1
+                    ("pending", "running", "completed", "failed", "skipped"), start=1
                 ):
                     rid = await _insert_reeval(
                         owner, aid=aid, sid=sid, jid=jid, seq=idx, state=st

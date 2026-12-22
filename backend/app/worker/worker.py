@@ -25,7 +25,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app import orchestrator
+from app import orchestrator, reevaluation_orchestrator
 from app.ai.contract import AnalysisClient
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
@@ -569,6 +569,12 @@ class Worker:
             )
         except Exception:
             logger.exception("analysis_recovery_failed")
+        try:
+            await reevaluation_orchestrator.process_pending_reevaluations(
+                self._engine, client=self._analysis_client
+            )
+        except Exception:
+            logger.exception("reevaluation_recovery_failed")
 
     async def run_once(self) -> bool:
         """1 件処理する。対象が無ければ False。"""

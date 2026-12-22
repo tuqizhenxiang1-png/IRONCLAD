@@ -474,6 +474,8 @@ def _candidate_for(
     proposed: ProposedFinding,
     evidence_ids: list[uuid.UUID],
     risk: RiskAssessment,
+    *,
+    analysis_reevaluation_id: uuid.UUID | None = None,
 ) -> FindingCandidate:
     return FindingCandidate(
         assessment_id=step.assessment_id,
@@ -481,6 +483,7 @@ def _candidate_for(
         description=proposed.description,
         evidence_ids=evidence_ids,
         execution_step_id=step.id,
+        analysis_reevaluation_id=analysis_reevaluation_id,
         cwe_id=proposed.cwe_id,
         achieved_capability=step.achieved_capability,
         reference_ids=[proposed.cwe_id],
