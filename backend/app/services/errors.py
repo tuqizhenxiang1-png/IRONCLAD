@@ -84,3 +84,31 @@ class StopLockTimeoutError(ScanJobServiceError):
 
 class ReevaluationLinkError(ValueError):
     """再評価 Finding の関連付けが不正。"""
+
+
+class ReevaluationNotFoundError(Exception):
+    """対象の再評価が見つからない（不存在・親子不一致・他組織）。"""
+
+
+class StepNotReevaluableError(Exception):
+    """対象ステップが再評価できない状態。"""
+
+
+class ActiveReevaluationExistsError(Exception):
+    """同一ステップに active な再評価が既に存在する。"""
+
+
+class ReevaluationLimitReachedError(Exception):
+    """reevaluation_seq の上限に達した。"""
+
+
+class ReevaluationSeqConflictError(Exception):
+    """reevaluation_seq の採番が衝突した。"""
+
+
+class ReevaluationNotCancellableError(Exception):
+    """終端状態のためキャンセルできない。"""
+
+
+class ReevaluationRunningError(Exception):
+    """実行中のためキャンセルできない。"""
