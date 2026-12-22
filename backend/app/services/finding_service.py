@@ -37,7 +37,10 @@ from app.services.risk_service import Confidence, CvssScore, EnvironmentalRisk
 CAPABILITY_LEVEL: dict[str, int] = {"none": 0, "passive": 1, "active": 2}
 _ASSESSMENT_FK = "fk_findings_assessment_id_assessments"
 # uq_findings_step_cwe の部分 UNIQUE 述語。Migration と同一文字列を保つ。
-_DEDUP_PREDICATE = "execution_step_id IS NOT NULL AND cwe_id IS NOT NULL"
+_DEDUP_PREDICATE = (
+    "execution_step_id IS NOT NULL AND cwe_id IS NOT NULL "
+    "AND analysis_reevaluation_id IS NULL"
+)
 
 
 class ReasonCode(StrEnum):
@@ -216,6 +219,7 @@ async def _persist(
                         ).where(
                             Finding.execution_step_id == resolved_step_id,
                             Finding.cwe_id == candidate.cwe_id,
+                            Finding.analysis_reevaluation_id.is_(None),
                         )
                     )
                 ).first()

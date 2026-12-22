@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from app.models.analysis_reevaluation import AnalysisReevaluation
 from app.models.approval import Approval
 from app.models.assessment import Assessment
 from app.models.base import Base
@@ -24,6 +25,7 @@ from app.models.ticket_consumption import TicketConsumption
 from app.models.tool_registry import ToolRegistry
 
 __all__ = [
+    "AnalysisReevaluation",
     "Approval",
     "Assessment",
     "Base",

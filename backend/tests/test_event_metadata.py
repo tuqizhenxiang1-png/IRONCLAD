@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+
 import pytest
 
 from app.services.errors import InvalidEventMetadataError
-from app.services.event_metadata import MAX_METADATA_BYTES, validate_metadata
+from app.services.event_metadata import (
+    ANALYSIS_REASONS,
+    MAX_METADATA_BYTES,
+    validate_metadata,
+)
 
 HOST = "a.example.com"
 
@@ -248,3 +255,40 @@ def test_analysis_failed_accepts_attempt_bounds(attempts: int) -> None:
         {"stage": "analysis", "reason": "TIMEOUT", "attempts": attempts},
     )
     assert out["attempts"] == attempts
+
+
+def test_analysis_reasons_has_exact_six_values() -> None:
+    assert ANALYSIS_REASONS == frozenset(
+        {
+            "ANALYSIS_ERROR",
+            "INVALID_OUTPUT",
+            "TIMEOUT",
+            "SCOPE_VERSION_MISMATCH",
+            "SCOPE_SNAPSHOT_INVALID",
+            "STALE_ATTEMPT_EXHAUSTED",
+        }
+    )
+    assert len(ANALYSIS_REASONS) == 6
+
+
+def test_analysis_failed_accepts_reevaluation_id_and_within_byte_limit() -> None:
+    reeval_id = str(uuid.uuid4())
+    for reason in ANALYSIS_REASONS:
+        payload = {
+            "stage": "analysis",
+            "reason": reason,
+            "attempts": 3,
+            "analysis_reevaluation_id": reeval_id,
+        }
+        out = validate_metadata("analysis_failed", payload)
+        assert out == payload
+        encoded_bytes = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        assert encoded_bytes <= MAX_METADATA_BYTES
+
+
+def test_analysis_failed_rejects_unknown_reason() -> None:
+    with pytest.raises(InvalidEventMetadataError, match="not in allowed"):
+        validate_metadata(
+            "analysis_failed",
+            {"stage": "analysis", "reason": "FOO", "attempts": 1},
+        )

@@ -430,13 +430,146 @@ def test_app_worker_has_no_table_level_update() -> None:
 
 
 @pytest.mark.integration
+def test_analysis_reevaluations_column_update_grants() -> None:
+    """analysis_reevaluations は表単位 UPDATE 無し、worker 7 列・web 6 列のみ許可。"""
+    worker_allowed_cols = (
+        "state",
+        "attempts",
+        "attempt_id",
+        "started_at",
+        "finished_at",
+        "error_reason",
+        "updated_at",
+    )
+    web_allowed_cols = (
+        "state",
+        "cancelled_by",
+        "cancelled_at",
+        "cancel_reason",
+        "finished_at",
+        "updated_at",
+    )
+    immutable_cols = (
+        "id",
+        "assessment_id",
+        "execution_step_id",
+        "scan_job_id",
+        "reevaluation_seq",
+        "requested_by",
+        "reason",
+        "request_id",
+        "source_scope_version",
+        "source_scope_snapshot",
+        "requested_scope_version",
+        "requested_scope_origin",
+        "requested_scope_snapshot",
+        "requested_scope_hash",
+        "created_at",
+    )
+
+    async def scenario() -> None:
+        async with pg_session() as owner:
+            for role in ("app_worker", "app_web"):
+                assert (
+                    await owner.execute(
+                        text(
+                            "select has_table_privilege(:r, 'analysis_reevaluations', 'UPDATE')"
+                        ),
+                        {"r": role},
+                    )
+                ).scalar_one() is False
+                assert (
+                    await owner.execute(
+                        text(
+                            "select has_table_privilege(:r, 'analysis_reevaluations', 'DELETE')"
+                        ),
+                        {"r": role},
+                    )
+                ).scalar_one() is False
+            assert (
+                await owner.execute(
+                    text(
+                        "select has_table_privilege('app_worker', 'analysis_reevaluations', 'INSERT')"
+                    )
+                )
+            ).scalar_one() is False
+
+            for role, denied in (
+                ("app_worker", immutable_cols + ("cancelled_by", "cancelled_at", "cancel_reason")),
+                ("app_web", immutable_cols + ("attempts", "attempt_id", "started_at", "error_reason")),
+            ):
+                bad = (
+                    await owner.execute(
+                        text(
+                            "select c from unnest(CAST(:cols AS text[])) as c"
+                            " where has_column_privilege(:r, 'analysis_reevaluations', c, 'UPDATE')"
+                        ),
+                        {"r": role, "cols": list(denied)},
+                    )
+                ).scalars().all()
+                assert bad == [], (role, bad)
+
+            column_grants = (
+                await owner.execute(
+                    text(
+                        "select grantee, column_name from information_schema.role_column_grants"
+                        " where table_name = 'analysis_reevaluations' and privilege_type = 'UPDATE'"
+                        " and grantee <> 'postgres'"
+                    )
+                )
+            ).all()
+            expected = {("app_worker", c) for c in worker_allowed_cols} | {
+                ("app_web", c) for c in web_allowed_cols
+            }
+            assert {tuple(row) for row in column_grants} == expected
+
+            # 複合制約・トリガの存在確認
+            constraints = set(
+                (
+                    await owner.execute(
+                        text(
+                            "select conname from pg_constraint "
+                            "where conname in ("
+                            "'uq_execution_steps_id_assessment_job',"
+                            "'fk_analysis_reevaluations_step_assessment_job',"
+                            "'uq_analysis_reevaluations_id_step_assessment',"
+                            "'ck_findings_reevaluation_requires_step',"
+                            "'fk_findings_reevaluation_step_assessment'"
+                            ")"
+                        )
+                    )
+                ).scalars().all()
+            )
+            assert constraints == {
+                "uq_execution_steps_id_assessment_job",
+                "fk_analysis_reevaluations_step_assessment_job",
+                "uq_analysis_reevaluations_id_step_assessment",
+                "ck_findings_reevaluation_requires_step",
+                "fk_findings_reevaluation_step_assessment",
+            }
+            trig = (
+                await owner.execute(
+                    text(
+                        "select count(*) from pg_trigger "
+                        "where tgname = 'trg_analysis_reevaluations_web_stamp' "
+                        "and not tgisinternal"
+                    )
+                )
+            ).scalar_one()
+            assert trig == 1
+            await owner.rollback()
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
 def test_app_readonly_is_denied_on_new_tables() -> None:
-    """E-7: 新規10テーブルすべてで permission denied。"""
+    """E-7: 新規テーブルすべてで permission denied。"""
 
     tables = (
         "tool_registry", "assessments", "scope_expansion_requests", "approvals",
         "execution_steps", "evidences", "findings", "finding_evidences",
-        "kb_records", "discovered_assets",
+        "kb_records", "discovered_assets", "analysis_reevaluations",
     )
 
     async def scenario() -> None:
@@ -454,14 +587,15 @@ def test_standard_roles_have_no_ddl_privileges() -> None:
 
     async def scenario() -> None:
         async with pg_session() as s:
-            for role in ("anon", "authenticated", "service_role"):
-                for priv in ("TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"):
-                    allowed = await s.scalar(
-                        text(
-                            "SELECT has_table_privilege(:r, 'public.assessments', :p)"
-                        ),
-                        {"r": role, "p": priv},
-                    )
-                    assert allowed is False, (role, priv)
+            for table in ("public.assessments", "public.analysis_reevaluations"):
+                for role in ("anon", "authenticated", "service_role"):
+                    for priv in ("TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"):
+                        allowed = await s.scalar(
+                            text(
+                                "SELECT has_table_privilege(:r, :t, :p)"
+                            ),
+                            {"r": role, "t": table, "p": priv},
+                        )
+                        assert allowed is False, (table, role, priv)
 
     run_pg(scenario)

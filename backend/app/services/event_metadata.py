@@ -81,6 +81,7 @@ ANALYSIS_REASONS: Final[frozenset[str]] = frozenset(
         "TIMEOUT",
         "SCOPE_VERSION_MISMATCH",
         "SCOPE_SNAPSHOT_INVALID",
+        "STALE_ATTEMPT_EXHAUSTED",
     }
 )
 
@@ -161,6 +162,9 @@ _STATUS_CODE = _int_range(100, 599)
 _BYTES = _int_range(0, 1_000_000_000)
 _HOPS = _int_range(1, 100)
 
+# metadata は監査用途。app_worker は scan_job_events.metadata の SELECT 権限を
+# 持たないため、Worker の参照経路として使わない。再評価の失敗理由は
+# analysis_reevaluations.error_reason を正とする。
 ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
     "job_created": {
         "target_host": _host,
@@ -232,6 +236,7 @@ ALLOWED_METADATA: Final[dict[str, dict[str, Checker]]] = {
         "stage": _enum(ANALYSIS_STAGES),
         "reason": _enum(ANALYSIS_REASONS),
         "attempts": _int_range(1, 3),
+        "analysis_reevaluation_id": _short_string,
     },
 }
 

@@ -28,7 +28,8 @@ _INSERT = text(
     "VALUES (:aid, 't', 'd', 'potential', :sid, :cwe, '{}'::jsonb, '{}'::jsonb, "
     "'{}'::jsonb, now()) "
     "ON CONFLICT (execution_step_id, cwe_id) "
-    "WHERE execution_step_id IS NOT NULL AND cwe_id IS NOT NULL DO NOTHING "
+    "WHERE execution_step_id IS NOT NULL AND cwe_id IS NOT NULL "
+    "AND analysis_reevaluation_id IS NULL DO NOTHING "
     "RETURNING id"
 )
 

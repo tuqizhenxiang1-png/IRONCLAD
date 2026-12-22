@@ -78,6 +78,7 @@ class ExecutionStep(Base):
             name="fk_execution_steps_scan_job_id_scan_jobs",
         ),
         nullable=True,
+        doc="紐づくスキャンジョブ ID。scan_job_id IS NULL の ExecutionStep は分析再評価（analysis_reevaluations）の対象外。",
     )
     step_index: Mapped[int] = mapped_column(Integer, nullable=False)
     tool_id: Mapped[str] = mapped_column(
@@ -132,6 +133,12 @@ class ExecutionStep(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_execution_steps"),
         UniqueConstraint("ticket_id", name="uq_execution_steps_ticket_id"),
+        UniqueConstraint(
+            "id",
+            "assessment_id",
+            "scan_job_id",
+            name="uq_execution_steps_id_assessment_job",
+        ),
         CheckConstraint("step_index >= 1", name="step_index"),
         CheckConstraint("tier BETWEEN 0 AND 4", name="tier"),
         CheckConstraint(

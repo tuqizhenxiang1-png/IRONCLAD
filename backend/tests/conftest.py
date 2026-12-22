@@ -63,6 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import create_migration_engine
+from app.models.analysis_reevaluation import AnalysisReevaluation
 from app.models.evidence import Evidence
 from app.models.execution_step import ExecutionStep
 from app.models.finding import Finding
@@ -104,7 +105,8 @@ async def purge_host(session: AsyncSession, host: str) -> None:
     参照元は ON DELETE RESTRICT（ただし finding_evidences.finding_id のみ CASCADE）のため、
     依存の深い側から消す。順序:
     scan_job_events -> ticket_consumptions -> scan_host_quarantines
-    -> finding_evidences -> findings(step 紐づき) -> evidences -> execution_steps -> scan_jobs。
+    -> finding_evidences -> findings(step / reevaluation 紐づき)
+    -> analysis_reevaluations -> evidences -> execution_steps -> scan_jobs。
 
     execution_step_id を持つ findings は削除し、NULL のものは残す。
     CASCADE は Finding 削除時のみ発火する。NULL-step の Finding が evidence を
@@ -134,6 +136,17 @@ async def purge_host(session: AsyncSession, host: str) -> None:
     step_ids = (
         await session.execute(
             select(ExecutionStep.id).where(ExecutionStep.scan_job_id.in_(job_ids))
+        )
+    ).scalars().all()
+
+    reeval_ids = (
+        await session.execute(
+            select(AnalysisReevaluation.id).where(
+                or_(
+                    AnalysisReevaluation.scan_job_id.in_(job_ids),
+                    AnalysisReevaluation.execution_step_id.in_(step_ids),
+                )
+            )
         )
     ).scalars().all()
 
@@ -167,9 +180,18 @@ async def purge_host(session: AsyncSession, host: str) -> None:
                 FindingEvidence.evidence_id.in_(evidence_ids)
             )
         )
-    if step_ids:
+    if step_ids or reeval_ids:
         await session.execute(
-            delete(Finding).where(Finding.execution_step_id.in_(step_ids))
+            delete(Finding).where(
+                or_(
+                    Finding.execution_step_id.in_(step_ids),
+                    Finding.analysis_reevaluation_id.in_(reeval_ids),
+                )
+            )
+        )
+    if reeval_ids:
+        await session.execute(
+            delete(AnalysisReevaluation).where(AnalysisReevaluation.id.in_(reeval_ids))
         )
     if evidence_ids:
         await session.execute(delete(Evidence).where(Evidence.id.in_(evidence_ids)))

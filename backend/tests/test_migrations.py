@@ -27,7 +27,7 @@ from app.models.base import Base
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 INITIAL_REVISION = "4f3c1a9b7d2e"
-HEAD_REVISION = "b3d4e5f6a7b8"
+HEAD_REVISION = "c4e5f6a7b8c9"
 
 _RAW_URL = (
     "postgresql://postgres.ref:s3cretpw@db.example.supabase.co:5432/postgres?sslmode=require"
@@ -166,7 +166,7 @@ def test_revision_chain_reaches_initial() -> None:
 
     revision = script.get_revision(HEAD_REVISION)
     assert revision is not None
-    assert revision.down_revision == "a2c3d4e5f6b7"
+    assert revision.down_revision == "b3d4e5f6a7b8"
 
     seen: list[str] = []
     current = revision
@@ -267,6 +267,30 @@ def test_offline_generation_does_not_create_engine(
     command.upgrade(_config(), "head", sql=True)
 
     assert INITIAL_REVISION in capsys.readouterr().out
+
+
+def test_reevaluation_offline_upgrade_sql_has_no_double_semicolon(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(config_module, "get_settings", _settings)
+
+    command.upgrade(_config(), "b3d4e5f6a7b8:c4e5f6a7b8c9", sql=True)
+
+    out = capsys.readouterr().out
+    assert "CREATE TABLE analysis_reevaluations" in out
+    assert ";;" not in out
+    assert "STALE_ATTEMPT_EXHAUSTED" in out
+    assert "cancel_reason IS NULL" in out
+
+
+def test_reevaluation_offline_downgrade_raises_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config_module, "get_settings", _settings)
+
+    with pytest.raises(RuntimeError, match="オフライン downgrade は非対応"):
+        command.downgrade(_config(), "c4e5f6a7b8c9:b3d4e5f6a7b8", sql=True)
 
 
 # --- エンジン ---

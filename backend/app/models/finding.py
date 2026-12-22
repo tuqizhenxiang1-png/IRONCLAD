@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     PrimaryKeyConstraint,
     Text,
@@ -90,6 +91,10 @@ class Finding(Base):
         ),
         nullable=True,
     )
+    analysis_reevaluation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
     cwe_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
@@ -110,6 +115,21 @@ class Finding(Base):
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_findings"),
+        ForeignKeyConstraint(
+            ["analysis_reevaluation_id", "execution_step_id", "assessment_id"],
+            [
+                "analysis_reevaluations.id",
+                "analysis_reevaluations.execution_step_id",
+                "analysis_reevaluations.assessment_id",
+            ],
+            name="fk_findings_reevaluation_step_assessment",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "analysis_reevaluation_id IS NULL "
+            "OR (execution_step_id IS NOT NULL AND assessment_id IS NOT NULL)",
+            name="reevaluation_requires_step",
+        ),
         CheckConstraint(
             "verdict IN ('confirmed','potential','inconclusive')",
             name="verdict",
@@ -124,6 +144,18 @@ class Finding(Base):
             "execution_step_id",
             "cwe_id",
             unique=True,
-            postgresql_where=text("execution_step_id IS NOT NULL AND cwe_id IS NOT NULL"),
+            postgresql_where=text(
+                "execution_step_id IS NOT NULL AND cwe_id IS NOT NULL "
+                "AND analysis_reevaluation_id IS NULL"
+            ),
+        ),
+        Index(
+            "uq_findings_reeval_cwe",
+            "analysis_reevaluation_id",
+            "cwe_id",
+            unique=True,
+            postgresql_where=text(
+                "analysis_reevaluation_id IS NOT NULL AND cwe_id IS NOT NULL"
+            ),
         ),
     )
