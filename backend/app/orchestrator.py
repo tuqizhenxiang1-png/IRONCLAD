@@ -11,8 +11,10 @@ import logging
 import uuid
 from typing import Any
 
+from asyncpg.exceptions import ConnectionDoesNotExistError, InterfaceError
 from pydantic import ValidationError
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.ai.contract import (
@@ -48,6 +50,7 @@ TIMEOUT = "TIMEOUT"
 ANALYSIS_ERROR = "ANALYSIS_ERROR"
 SCOPE_VERSION_MISMATCH = "SCOPE_VERSION_MISMATCH"
 SCOPE_SNAPSHOT_INVALID = "SCOPE_SNAPSHOT_INVALID"
+STALE_ATTEMPT_EXHAUSTED = "STALE_ATTEMPT_EXHAUSTED"
 
 
 class ScopeVersionMismatchError(RuntimeError):
@@ -97,6 +100,7 @@ _RECOVERY_SQL = text(
     (SELECT id, analysis_started_at FROM execution_steps
       WHERE analysis_state = 'running'
         AND analysis_started_at < now() - interval '{RUNNING_STALE_SECONDS} seconds'
+        AND analysis_attempts < {MAX_ATTEMPTS}
       ORDER BY analysis_started_at LIMIT :limit)
     UNION ALL
     (SELECT id, analysis_started_at FROM execution_steps
@@ -139,6 +143,118 @@ _DONE_SQL = text(
      WHERE id = :step_id
     """
 )
+
+# 最終試行（attempts >= MAX_ATTEMPTS）が stale 化した行を 1 行ずつ failed 終端化する。
+# UPDATE 側の analysis_state / analysis_attempts 再検査は競合時の防御的チェック。
+_TERMINATE_STALE_EXHAUSTED_SQL = text(
+    f"""
+    WITH stale AS (
+        SELECT id
+          FROM execution_steps
+         WHERE analysis_state = 'running'
+           AND analysis_attempts >= {MAX_ATTEMPTS}
+           AND analysis_started_at < now() - interval '{RUNNING_STALE_SECONDS} seconds'
+           AND id <> ALL(CAST(:exclude_ids AS uuid[]))
+         ORDER BY analysis_started_at
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1
+    )
+    UPDATE execution_steps s
+       SET analysis_state = 'failed',
+           analysis_attempt_id = NULL,
+           analysis_finished_at = now(),
+           updated_at = now()
+      FROM stale
+     WHERE s.id = stale.id
+       AND s.analysis_state = 'running'
+       AND s.analysis_attempts >= {MAX_ATTEMPTS}
+    RETURNING s.id, s.scan_job_id, s.analysis_attempts
+    """
+)
+
+
+def _is_connection_lost(exc: BaseException) -> bool:
+    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return True
+    orig = getattr(exc, "orig", exc)
+    return isinstance(orig, (InterfaceError, ConnectionDoesNotExistError))
+
+
+async def _terminate_stale_exhausted_steps(engine: AsyncEngine, limit: int) -> int:
+    """最終試行が stale 化した行を 1 行ずつ failed へ終端化する。
+
+    対象は running かつ attempts >= MAX_ATTEMPTS かつ started_at が
+    RUNNING_STALE_SECONDS 超。attempts は据え置き、attempt_id を NULL にして
+    遅延 Worker を fencing で弾く。イベントは scan_job_id がある場合のみ記録する。
+
+    1 行 1 トランザクション。イベント記録失敗時は rollback して当該行を除外し、
+    同一ティック内の再選択を防ぐ。行を特定できない段階の例外は再試行せず中断する。
+
+    metadata の attempts は event_metadata の _int_range(1, 3) で検証されるため、
+    analysis_attempts の CHECK 上限を 4 以上へ広げる際は event_metadata 側も
+    同時に広げること。
+    """
+    terminated = 0
+    excluded: set[uuid.UUID] = set()
+
+    for _ in range(limit):
+        step_id: uuid.UUID | None = None
+        row_known = False
+        async with AsyncSession(engine) as session:
+            try:
+                row = (
+                    await session.execute(
+                        _TERMINATE_STALE_EXHAUSTED_SQL,
+                        {"exclude_ids": [str(u) for u in excluded]},
+                    )
+                ).first()
+
+                if row is None:
+                    return terminated
+
+                step_id, scan_job_id, attempts = row
+                row_known = True
+
+                if step_id in excluded:  # 保険
+                    await session.rollback()
+                    continue
+
+                if scan_job_id is not None:
+                    fence = await session.scalar(
+                        select(ScanJob.fence).where(ScanJob.id == scan_job_id)
+                    )
+                    await append_event(
+                        session,
+                        job_id=scan_job_id,
+                        event_type="analysis_failed",
+                        actor="worker",
+                        fence=int(fence or 0),
+                        metadata={
+                            "stage": "analysis",
+                            "reason": STALE_ATTEMPT_EXHAUSTED,
+                            "attempts": int(attempts),
+                        },
+                    )
+
+                await session.commit()
+                terminated += 1
+
+            except Exception as exc:
+                await session.rollback()
+                if _is_connection_lost(exc):
+                    logger.warning("stale_terminate_aborted terminated=%d", terminated)
+                    return terminated
+                if row_known and step_id is not None:
+                    excluded.add(step_id)
+                    logger.exception("stale_terminate_failed step=%s", step_id)
+                else:
+                    logger.exception(
+                        "stale_terminate_aborted_no_row terminated=%d", terminated
+                    )
+                    return terminated
+
+    logger.warning("stale_terminate_capped terminated=%d limit=%d", terminated, limit)
+    return terminated
 
 
 async def _claim(engine: AsyncEngine, step_id: uuid.UUID) -> tuple[uuid.UUID, int] | None:
@@ -549,9 +665,16 @@ async def analyze_pending_steps(
     client: AnalysisClient | None = None,
     limit: int = RECOVERY_BATCH_LIMIT,
 ) -> int:
-    """Recovery 候補を列挙して 1 件ずつ解析する。処理件数を返す。"""
+    """stale な最終試行を終端化し、続いて Recovery 候補を 1 件ずつ解析する。
+
+    戻り値は「終端化件数 + 解析件数」。終端化・解析それぞれに limit を適用するため
+    最大 2 * limit。limit=1 では終端化 1 件で解析 0 件になり得る。
+    """
     if client is None:
         return 0
+
+    terminated = await _terminate_stale_exhausted_steps(engine, limit)
+
     async with AsyncSession(engine) as session:
         step_ids = list(
             (await session.scalars(_RECOVERY_SQL, {"limit": limit})).all()
@@ -563,4 +686,5 @@ async def analyze_pending_steps(
                 processed += 1
         except Exception:
             logger.exception("analysis_recovery_step_failed step=%s", step_id)
-    return processed
+    logger.info("recovery terminated=%d processed=%d", terminated, processed)
+    return terminated + processed

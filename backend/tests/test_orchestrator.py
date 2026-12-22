@@ -14,8 +14,14 @@ from sqlalchemy.exc import OperationalError
 from app.ai.contract import AnalysisResult, ProposedFinding
 from app.ai.mock_ai import DeterministicMockAI, FailingMockAI, InvalidOutputMockAI
 from app.core.config import get_settings
-from app.orchestrator import analyze_pending_steps, analyze_step
+from app.orchestrator import (
+    _finalize_success,
+    _record_failure,
+    analyze_pending_steps,
+    analyze_step,
+)
 from app.services.assessment_service import create_assessment
+from app.services.chain_verify import verify_chain
 from app.services.event_metadata import validate_metadata
 from app.services.evidence_service import record_evidence
 from app.services.risk_service import DEFAULT_CVSS_VECTOR, cvss_base_score
@@ -1392,5 +1398,467 @@ def test_recovery_with_null_client_returns_zero() -> None:
         finally:
             await engine.dispose()
             await _cleanup(env)
+
+    run_pg(scenario)
+
+
+# --- Stale Exhausted Terminalization (Stage A-2) ---
+
+
+async def _set_attempt_id(step_id: uuid.UUID, attempt_id: uuid.UUID) -> None:
+    async with pg_session() as owner:
+        await owner.execute(
+            text(
+                "UPDATE execution_steps SET analysis_attempt_id = :att WHERE id = :sid"
+            ),
+            {"att": attempt_id, "sid": step_id},
+        )
+        await owner.commit()
+
+
+async def _analysis_failed_rows(job_id: uuid.UUID) -> list[tuple[Any, ...]]:
+    async with pg_session() as owner:
+        return list(
+            (
+                await owner.execute(
+                    text(
+                        "SELECT actor, metadata->>'stage', metadata->>'reason', "
+                        "       metadata->>'attempts' "
+                        "FROM scan_job_events "
+                        "WHERE job_id = :jid AND event_type = 'analysis_failed' "
+                        "ORDER BY event_seq"
+                    ),
+                    {"jid": job_id},
+                )
+            ).all()
+        )
+
+
+@pytest.mark.integration
+def test_stale_running_attempts_2_is_reclaimed_to_3() -> None:
+    """Test 1: attempts=2 の stale running は reclaim され attempts=3 になる。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=2, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            processed = await analyze_pending_steps(engine, client=client, limit=5)
+            assert processed == 1
+            assert len(client.requests) == 1
+            state = await _state(env["step_id"])
+            assert state[0] == "done"
+            assert state[1] == 3
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_is_terminated_to_failed() -> None:
+    """Test 2: attempts=3 の stale running が failed に終端化される。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            processed = await analyze_pending_steps(engine, client=client, limit=5)
+            assert processed == 1
+            assert client.requests == []
+            assert (await _state(env["step_id"]))[0] == "failed"
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_preserves_attempts_clears_attempt_id_and_sets_finished_at() -> None:
+    """Test 3: attempts=3 据え置き・attempt_id=NULL・finished_at/updated_at 設定。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        async with pg_session() as owner:
+            old_updated = (
+                await owner.execute(
+                    text(
+                        "UPDATE execution_steps "
+                        "SET updated_at = now() - interval '60 seconds' "
+                        "WHERE id = :sid RETURNING updated_at"
+                    ),
+                    {"sid": env["step_id"]},
+                )
+            ).scalar_one()
+            await owner.commit()
+        engine = _engine()
+        try:
+            await analyze_pending_steps(engine, client=_RecordingClient(), limit=5)
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 3
+            assert state[2] is None
+            assert state[3] is True
+            async with pg_session() as owner:
+                new_updated = await owner.scalar(
+                    text("SELECT updated_at FROM execution_steps WHERE id = :sid"),
+                    {"sid": env["step_id"]},
+                )
+            assert new_updated > old_updated
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_emits_single_analysis_failed_event() -> None:
+    """Test 4: reason='STALE_ATTEMPT_EXHAUSTED' かつ attempts='3' の analysis_failed が 1 件。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            await analyze_pending_steps(engine, client=_RecordingClient(), limit=5)
+            rows = await _analysis_failed_rows(env["job_id"])
+            assert rows == [("worker", "analysis", "STALE_ATTEMPT_EXHAUSTED", "3")]
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_keeps_hash_chain_valid() -> None:
+    """Test 5: 終端化後のハッシュ鎖が verify_chain で正常と判定される。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            await analyze_pending_steps(engine, client=_RecordingClient(), limit=5)
+            async with pg_session() as owner:
+                report = await verify_chain(owner, env["job_id"])
+            assert report.ok is True
+            assert report.actual_length == report.expected_length
+            assert report.actual_length >= 2
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_not_terminated_before_threshold() -> None:
+    """Test 6: started_at = now() - 100s（閾値 120s 未満）では終端化されない。"""
+
+    async def scenario() -> None:
+        # 閾値 120s に対し 20s の余裕。リモート DB の往復遅延で境界を跨ぐのを防ぐ。
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=100
+        )
+        old_att = uuid.uuid4()
+        await _set_attempt_id(env["step_id"], old_att)
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            processed = await analyze_pending_steps(engine, client=client, limit=5)
+            assert processed == 0
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "running"
+            assert state[1] == 3
+            assert state[2] == old_att
+            assert state[3] is False
+            assert await _analysis_failed_rows(env["job_id"]) == []
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_late_worker_after_stale_termination_writes_nothing() -> None:
+    """Test 7: 終端化後に旧 attempt_id で success / failure を呼んでも状態・イベント不変。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        old_att = uuid.uuid4()
+        await _set_attempt_id(env["step_id"], old_att)
+        engine = _engine()
+        try:
+            await analyze_pending_steps(engine, client=_RecordingClient(), limit=5)
+            await _finalize_success(
+                engine,
+                env["step_id"],
+                old_att,
+                [
+                    ProposedFinding(
+                        title="Late finding",
+                        description="must be ignored",
+                        cwe_id="CWE-200",
+                    )
+                ],
+                env["evidence_ids"],
+                scope=build_scope(env["host"]),
+                actor="worker",
+                request_id=None,
+            )
+            await _record_failure(engine, env["step_id"], old_att, 3, "TIMEOUT")
+
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 3
+            assert state[2] is None
+            assert state[3] is True
+            assert await _findings(env["step_id"]) == []
+            assert await _analysis_failed_rows(env["job_id"]) == [
+                ("worker", "analysis", "STALE_ATTEMPT_EXHAUSTED", "3")
+            ]
+            assert "finding_evaluated" not in await _events(env["job_id"])
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_sequential_recovery_emits_single_event() -> None:
+    """Test 8(a): 連続 2 回 recovery を実行してもイベントは 1 件のみ。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            first = await analyze_pending_steps(engine, client=client, limit=5)
+            second = await analyze_pending_steps(engine, client=client, limit=5)
+            assert first == 1
+            assert second == 0
+            assert await _analysis_failed_rows(env["job_id"]) == [
+                ("worker", "analysis", "STALE_ATTEMPT_EXHAUSTED", "3")
+            ]
+            async with pg_session() as owner:
+                assert (await verify_chain(owner, env["job_id"])).ok is True
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_concurrent_recovery_emits_single_event() -> None:
+    """Test 8(b): asyncio.gather で同時 2 回 recovery してもイベントは 1 件のみ。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        await _set_attempt_id(env["step_id"], uuid.uuid4())
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            results = await asyncio.gather(
+                analyze_pending_steps(engine, client=client, limit=5),
+                analyze_pending_steps(engine, client=client, limit=5),
+            )
+            assert sorted(results) == [0, 1]
+            state = await _state(env["step_id"])
+            assert state[0] == "failed"
+            assert state[1] == 3
+            assert state[2] is None
+            assert await _analysis_failed_rows(env["job_id"]) == [
+                ("worker", "analysis", "STALE_ATTEMPT_EXHAUSTED", "3")
+            ]
+            async with pg_session() as owner:
+                assert (await verify_chain(owner, env["job_id"])).ok is True
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_capped_by_limit_without_starving_recovery() -> None:
+    """Test 9: exhausted 6 件 + pending 1 件 + attempts=1 stale 1 件、limit=3。"""
+
+    async def scenario() -> None:
+        exhausted = [
+            await _setup(
+                analysis_state="running",
+                analysis_attempts=3,
+                started_ago=300 + i * 10,
+            )
+            for i in range(6)
+        ]
+        for item in exhausted:
+            await _set_attempt_id(item["step_id"], uuid.uuid4())
+        pending = await _setup()
+        reclaimable = await _setup(
+            analysis_state="running", analysis_attempts=1, started_ago=200
+        )
+        await _set_attempt_id(reclaimable["step_id"], uuid.uuid4())
+
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            total = await analyze_pending_steps(engine, client=client, limit=3)
+
+            ex_states = [
+                (await _state(item["step_id"]))[0] for item in exhausted
+            ]
+            assert ex_states.count("failed") == 3
+            assert ex_states.count("running") == 3
+            assert (await _state(pending["step_id"]))[0] == "done"
+            assert (await _state(reclaimable["step_id"]))[0] == "done"
+            assert (await _state(reclaimable["step_id"]))[1] == 2
+            assert len(client.requests) == 2
+            assert total == 5
+        finally:
+            await engine.dispose()
+            for item in exhausted:
+                await _cleanup(item)
+            await _cleanup(pending)
+            await _cleanup(reclaimable)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_event_failure_rolls_back_and_excludes_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test 10: append_event 失敗時は running/attempts=3 に巻き戻り無限ループしない。"""
+
+    async def scenario() -> None:
+        env = await _setup(
+            analysis_state="running", analysis_attempts=3, started_ago=121
+        )
+        old_att = uuid.uuid4()
+        await _set_attempt_id(env["step_id"], old_att)
+        calls = 0
+
+        async def boom(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("append_event boom")
+
+        monkeypatch.setattr("app.orchestrator.append_event", boom)
+        engine = _engine()
+        try:
+            client = _RecordingClient()
+            total = await analyze_pending_steps(engine, client=client, limit=5)
+            assert total == 0
+            assert calls == 1
+            assert client.requests == []
+            state = await _state(env["step_id"])
+            assert state[0] == "running"
+            assert state[1] == 3
+            assert state[2] == old_att
+            assert state[3] is False
+            assert await _analysis_failed_rows(env["job_id"]) == []
+        finally:
+            await engine.dispose()
+            await _cleanup(env)
+
+    run_pg(scenario)
+
+
+@pytest.mark.integration
+def test_stale_exhausted_with_null_scan_job_terminates_without_event() -> None:
+    """Test 11: scan_job_id IS NULL の exhausted はイベントなしで終端化される。"""
+
+    async def scenario() -> None:
+        host = new_host()
+        org = get_settings().organization_id
+        assert org is not None
+        aid: uuid.UUID | None = None
+        engine = _engine()
+        try:
+            async with pg_session() as owner:
+                assessment = await create_assessment(
+                    owner,
+                    organization_id=org,
+                    owner_id=uuid.uuid4(),
+                    target_url=f"https://{host}/",
+                    mode="validate",
+                    autonomy_level="Lv1",
+                    scope=build_scope(host).to_json_dict(),
+                    budget={"cost": 100},
+                    commit=True,
+                )
+                aid = assessment.id
+                step_id = (
+                    await owner.execute(
+                        text(
+                            "INSERT INTO execution_steps ("
+                            "assessment_id, scan_job_id, step_index, tool_id, proposal_hash, "
+                            "tool_input, tier, scope_version, state, updated_at, "
+                            "gate_decision, execution_status, achieved_capability, "
+                            "analysis_state, analysis_attempts, analysis_attempt_id, "
+                            "analysis_started_at, analysis_finished_at"
+                            ") VALUES ("
+                            ":aid, NULL, 1, 'http_fetch', :ph, '{}'::jsonb, 1, 1, "
+                            "'succeeded', now(), 'allowed', 'success', 'passive', "
+                            "'running', 3, :att, now() - interval '121 seconds', NULL"
+                            ") RETURNING id"
+                        ),
+                        {"aid": aid, "ph": uuid.uuid4().hex, "att": uuid.uuid4()},
+                    )
+                ).scalar_one()
+                await owner.commit()
+
+            client = _RecordingClient()
+            total = await analyze_pending_steps(engine, client=client, limit=5)
+            assert total == 1
+            assert client.requests == []
+            state = await _state(step_id)
+            assert state[0] == "failed"
+            assert state[1] == 3
+            assert state[2] is None
+            assert state[3] is True
+        finally:
+            await engine.dispose()
+            if aid is not None:
+                async with pg_session() as owner:
+                    await owner.execute(
+                        text("DELETE FROM execution_steps WHERE assessment_id = :aid"),
+                        {"aid": aid},
+                    )
+                    await owner.execute(
+                        text("DELETE FROM assessments WHERE id = :aid"),
+                        {"aid": aid},
+                    )
+                    await owner.commit()
 
     run_pg(scenario)
