@@ -4,7 +4,7 @@
 - 対象環境: ローカル開発環境（Windows / PowerShell / Docker Desktop）
 - 対象読者: リポジトリの作業者
 - 関連ファイル: `backend/compose.yaml`, `backend/compose.test.yaml`, `backend/pytest.ini`, `backend/tests/test_network_lab.py`, `backend/tests/test_http_scan.py`
-- 関連手順: 隔離ラボの基本構成と Phase 1 実施記録は [nyu-roadmap-phase1-lab.md](nyu-roadmap-phase1-lab.md) を参照
+- 関連手順: 隔離ラボの基本構成と Phase 1 実施記録は [nyu-roadmap-phase1-lab.md](nyu-roadmap-phase1-lab.md) を参照／DB を伴う検証は [isolated-db-verification.md](isolated-db-verification.md) を参照
 
 ## 1. 目的
 
